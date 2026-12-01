@@ -34,10 +34,15 @@ struct mali_poly_geometry {
    struct poly_gs_info info;
 };
 
+struct mali_poly_tcs_layout {
+   uint64_t vertex_outputs;
+   uint32_t patch_constants, stride_el;
+};
+
 bool mali_poly_lower_geometry(nir_shader *gs, struct mali_poly_geometry *out);
 void mali_poly_geometry_finish(struct mali_poly_geometry *p);
-bool mali_poly_lower_vertex(nir_shader *vs);
-bool mali_poly_lower_tcs(nir_shader *tcs);
+bool mali_poly_lower_vertex(nir_shader *vs, uint64_t *outputs);
+bool mali_poly_lower_tcs(nir_shader *tcs, struct mali_poly_tcs_layout *layout);
 bool mali_poly_lower_tes_raster(nir_shader *tes);
 bool mali_poly_lower_tes_compute(nir_shader *tes, uint64_t *outputs);
 bool mali_poly_lower_params(nir_shader *nir, unsigned push_base);

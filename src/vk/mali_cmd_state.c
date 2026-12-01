@@ -121,6 +121,8 @@ MALI_PER_ARCH(cmd_bind_graphics)(struct mali_cmd_buffer *cmd, struct mali_graphi
    d->pipeline = p;
    d->dirty |= MALI_GFX_DIRTY_PIPELINE | MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU |
                MALI_GFX_DIRTY_BLEND | MALI_GFX_DIRTY_ZSD;
+   if (mali_gfx_viewport_depth_is_narrow(&dyn->vp.viewports[0]))
+      d->dirty |= MALI_GFX_DIRTY_VIEWPORT;
    /* Tables whose inputs from the pipeline side did not change stay. */
    if (!bd->vs_srt_key || bd->vs_srt_key != d->vs_srt_key)
       d->dirty |= MALI_GFX_DIRTY_VS_SRT;
@@ -172,7 +174,12 @@ MALI_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer, VkBuffer bu
 
    const uint32_t index_size = vk_index_type_to_bytes(indexType);
    const uint64_t addr = buf ? vk_buffer_address(buf, offset) : 0;
-   const uint32_t range = buf ? (uint32_t)MIN2(vk_buffer_range(buf, offset, size), UINT32_MAX) : 0;
+   const uint64_t bytes = buf ? vk_buffer_range(buf, offset, size) : 0;
+#if PAN_ARCH == 9
+   const uint64_t range = bytes;
+#else
+   const uint32_t range = MIN2(bytes, UINT32_MAX);
+#endif
 #if PAN_ARCH >= 9
    if (d->ib.index_size == index_size && d->ib.addr == addr && d->ib.size == range)
       return;
@@ -180,23 +187,6 @@ MALI_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer, VkBuffer bu
    d->ib.index_size = index_size;
    d->ib.addr = addr;
    d->ib.size = range;
-#if PAN_ARCH < 9
-   /* v7 can calculate the range on the CPU for indices it can read safely.
-    * Use the GPU when a writable, non-coherent buffer might contain stale
-    * CPU cache lines after a GPU write in a different command buffer. */
-   const struct mali_buffer *mb = buf ? container_of(buf, struct mali_buffer, vk) : NULL;
-   const VkMemoryPropertyFlags mem_props = (mb && mb->mem) ? mb->mem->props : 0;
-   const VkBufferUsageFlags2 gpu_writes = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
-      VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT;
-   const bool ib_cpu_readable =
-      (mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-      !(mem_props & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT |
-                     VK_MEMORY_PROPERTY_PROTECTED_BIT)) &&
-      ((mem_props & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) || !(buf->usage & gpu_writes));
-   cmd->jm.draw.ib_cpu = (ib_cpu_readable && mb->mem->bo.cpu)
-                            ? (const uint8_t *)mb->mem->bo.cpu + mb->mem_offset + offset
-                            : NULL;
-#endif
    d->dirty |= MALI_GFX_DIRTY_INDEX;
 }
 

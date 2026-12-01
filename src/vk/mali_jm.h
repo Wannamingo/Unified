@@ -241,6 +241,7 @@ struct mali_jm_draw_tmpl {
    uint32_t prim0;          /* Primitive word 0 without the index type */
    uint32_t packet_stride;  /* Allocation's vertex packet stride, for the heap estimate */
    bool secondary;          /* the varying shader runs (Primitive "Secondary Shader") */
+   bool line_viewport_bias;
 };
 #else
 /* A v7 draw's varying buffers, in the order of panvk's PANVK_VARY_BUF_*. */
@@ -309,8 +310,6 @@ struct mali_jm_draw_tmpl {
    uint64_t viewport;       /* Viewport descriptor (VIEWPORT) */
    uint64_t tiler, tsd;     /* layer 0's Tiler Context, the pass's Local Storage (PASS) */
    int32_t raw_vertex_offset;   /* the value the VS FAU block was built with */
-   /* The bound index buffer's CPU view (mali_cmd_state.c), NULL when none. */
-   const uint8_t *ib_cpu;
 };
 #endif
 
@@ -324,10 +323,6 @@ struct mali_jm_draw_tmpl {
  * draw's, which can finish first and leave them idle. */
 #define MALI_V7_TILER_DEFER 2
 
-/* A range [start, end) of GPU addresses. */
-struct mali_v7_range {
-   uint64_t start, end;
-};
 #endif
 
 /* Inside the job-manager command buffer: what submit reads, and the open
@@ -389,9 +384,9 @@ struct mali_jm_cmd {
     * job that its patch job makes a Tiler job (or a Null job). */
    uint8_t pend_tiler_ns;
    bool tiler_defer;
-   /* The varying arena of the indirect draws (mali_jm_cmd_draw_v7.c), from
-    * the first one on; returned to the device at reset. */
-   struct mali_cmd_slab *idraw_arena;
+   /* Growable GPU-only varying storage and its CPU-visible cursor. */
+   struct mali_kbase_bo idraw_arena;
+   struct mali_ptr idraw_header;
    /* vkCmdSetIndexRangeMALISX2: the smallest and largest index of the
     * next indexed draw, if it is the one named (index buffer, first index,
     * count); its index scan is then skipped (mali_jm_cmd_draw_v7.c). */
@@ -403,11 +398,6 @@ struct mali_jm_cmd {
    /* The Local Storage descriptor of the copy jobs (mali_jm_desc_v7.c
     * copy_tsd), 0 until the first one. */
    uint64_t copy_tsd;
-   /* The buffer memory that the transfers recorded so far write
-    * (mali_v7_note_buffer_write): struct mali_v7_range, sorted, disjoint
-    * and not touching. Empty unless the command buffer has such a
-    * transfer. */
-   struct util_dynarray buf_writes;
 #endif
 };
 
@@ -717,7 +707,7 @@ void mali_jm_draw_tmpl_init(struct mali_jm_draw_tmpl *t);
  *    a guess at its use of the tiler heap: vertices x instances x (packet
  *    stride + 16) on v9 (vertex packets and polygon lists), vertices x
  *    instances x 32 on v7 (polygon lists only: the varyings are in command
- *    memory). The next pass's begin closes the batch past half a heap slot.
+ *    memory). The next pass's begin closes the batch at its heap budget.
  */
 void mali_jm_cmd_pass_split(struct mali_cmd_buffer *cmd);
 
@@ -915,45 +905,12 @@ uint64_t mali_v7_meta_viewport(struct mali_cmd_buffer *cmd, uint32_t minx, uint3
 /* ---------------------------------------------------------------------- */
 /* Indexed draws (mali_jm_cmd_draw_v7.c)                                   */
 
-/*
- * Notes that a transfer recorded in cmd writes the size bytes of buffer
- * memory at GPU address addr (struct mali_jm_cmd::buf_writes); the buffer
- * copies, fills and updates and the image to buffer copies call it. The
- * v7 draw reads an indexed draw's indices on the CPU when the draw is
- * recorded, before such a write runs, and skips a draw whose indices one
- * of them writes (index_range). On failure the command buffer's error is
- * set.
- */
-void mali_v7_note_buffer_write(struct mali_cmd_buffer *cmd, uint64_t addr, uint64_t size);
+/* Allocate on first use. GPU writes commit backing in chunks, and the
+ * cursor is reset before each replay. Sets the command error on failure. */
+bool mali_v7_idraw_arena_init(struct mali_cmd_buffer *cmd);
 
-/*
- * The varying arena of a command buffer's indirect draws: one block, a
- * struct mali_jm_idraw_arena_hdr in its first MALI_IDRAW_ARENA_HDR bytes,
- * from which the patch jobs take each draw's varying buffers when it runs
- * (mali_jm_idraw_nir.c). The vertex count of an indirect draw is not known
- * when it is recorded, so its varyings cannot be sized then. A draw that
- * does not fit what is left is skipped and counted. 16 MiB holds, at 64
- * bytes of varyings per vertex, about 260,000 shaded vertices (vertex range
- * times instances, rounded up to a power of two for instanced draws) per
- * command buffer run.
- */
-#define MALI_V7_IDRAW_ARENA_SIZE (16u << 20)
-#define MALI_V7_IDRAW_ARENA_DATA (MALI_V7_IDRAW_ARENA_SIZE - MALI_IDRAW_ARENA_HDR)
-/* Arenas the device keeps for reuse. */
-#define MALI_V7_IDRAW_ARENAS_KEPT 2
-
-/* The command buffer's arena, taken on first use (from the device's kept
- * ones, else allocated) with its header zeroed, and restored to zero
- * before every later run. NULL on failure, with the error set. */
-struct mali_cmd_slab *mali_v7_idraw_arena(struct mali_cmd_buffer *cmd);
-
-/* The command buffer's varying arena of indirect draws (struct
- * mali_jm_cmd::idraw_arena) goes back to the device for reuse, at reset and
- * destruction; logs, once per device, when draws were dropped for want of
- * room in it. */
+/* Release the virtual range and its committed backing at reset or destroy. */
 void mali_v7_idraw_arena_release(struct mali_cmd_buffer *cmd);
-/* Frees the arenas the device keeps, at device destruction. */
-void mali_v7_idraw_arenas_finish(struct mali_device *dev);
 #endif /* PAN_ARCH < 9 */
 
 /* ---------------------------------------------------------------------- */
@@ -1000,6 +957,8 @@ struct mali_jm_atom_info {
    bool in_flight;          /* numbered and its event not read yet */
    uint8_t kind;            /* enum mali_jm_atom_kind */
    uint8_t slot;            /* MALI_JM_SLOT_*: in that slot's order, or NONE */
+   int16_t heap_slot;       /* the tiler allocation associated with a VTC atom */
+   uint64_t est_heap_bytes;
    /* Per slot, the newest atom in that slot's order this one waits for,
     * directly or through other atoms (itself, for its own slot). */
    mali_jm_ref cov[MALI_JM_SLOT_COUNT];
@@ -1112,10 +1071,6 @@ struct mali_jm_device {
    /* How many of mali_device::free_slabs are 1 MiB slabs for large blocks
     * (mali_jm_cmd_buffer.c); under mali_device::slab_lock. */
    unsigned free_big_slabs;
-   /* Varying arenas of indirect draws that command buffers gave back, for
-    * reuse (mali_jm_cmd_draw_v7.c); under mali_device::slab_lock. */
-   struct list_head idraw_arenas;
-   unsigned idraw_arena_count;
    bool idraw_dropped_said;
 #endif
 
@@ -1289,10 +1244,14 @@ extern const struct vk_sync_type MALI_PER_ARCH(sync_type);
 /* The device's sync types, binary first and then the timeline semaphore
  * type wrapped around it (mali_sync.c): what vk_physical_device_init gets. */
 const struct vk_sync_type *const *MALI_PER_ARCH(sync_types)(void);
+/* The same without sync-file import/export, for kernels without sync files. */
+const struct vk_sync_type *const *MALI_PER_ARCH(sync_types_no_sync_file)(void);
 
 /* Whether sync is one value of a timeline semaphore (a point sync): the
  * queue does not consume those when it waits on them. */
 bool MALI_PER_ARCH(sync_is_timeline_point)(const struct vk_sync *sync);
+/* The binary type of either set (sync_types or sync_types_no_sync_file). */
+bool MALI_PER_ARCH(sync_is_binary)(const struct vk_sync *sync);
 
 void MALI_PER_ARCH(sync_clear)(struct mali_sync *s);
 

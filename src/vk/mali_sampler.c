@@ -150,7 +150,7 @@ MALI_PER_ARCH(CreateSampler)(VkDevice _device, const VkSamplerCreateInfo *pCreat
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    if (sampler->vk.ycbcr_conversion &&
-       !(mali_ycbcr_enabled(mali_device_physical(dev)->arch) &&
+       !(mali_ycbcr_enabled(mali_device_physical(dev)) &&
          mali_format_is_ycbcr(sampler->vk.ycbcr_conversion->state.format))) {
       vk_sampler_destroy(&dev->vk, pAllocator, &sampler->vk);
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,

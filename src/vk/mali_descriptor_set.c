@@ -132,11 +132,11 @@ MALI_PER_ARCH(CreateBufferView)(VkDevice _device, const VkBufferViewCreateInfo *
    struct mali_buffer_packed desc;
    pan_pack(&desc, BUFFER, cfg) {
       cfg.buffer_type = MALI_BUFFER_TYPE_STRUCTURE;
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 11
       cfg.size = size & BITFIELD_MASK(32);
       cfg.size_hi = size >> 32;
 #else
-      /* 32 bits of size on v9: whole texels below 4 GiB. */
+      /* 32 bits of size on v9 and v10: whole texels below 4 GiB. */
       cfg.size = MIN2(size, (UINT32_MAX / stride) * (uint64_t)stride);
 #endif
       cfg.address = mali_buffer_gpu_va(buffer, pCreateInfo->offset);
@@ -308,10 +308,11 @@ pack_buffer(uint64_t addr, uint64_t range, bool ssbo, void *out)
    const uint64_t size = align64(range, ssbo ? 4 : 16);
    pan_cast_and_pack(out, BUFFER, cfg) {
       cfg.address = addr;
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 11
       cfg.size = size & BITFIELD_MASK(32);
       cfg.size_hi = size >> 32;
 #else
+      /* 32 bits of size on v9 and v10. */
       cfg.size = MIN2(size, UINT32_MAX & ~(uint64_t)(ssbo ? 3 : 15));
 #endif
    }
@@ -835,7 +836,7 @@ MALI_PER_ARCH(CreateDescriptorPool)(VkDevice _device, const VkDescriptorPoolCrea
       if (vk_descriptor_type_is_dynamic(ps->type))
          continue;
       if (ps->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-         slots += (mali_ycbcr_enabled(mali_device_physical(dev)->arch) ? 4ull : 2ull) *
+         slots += (mali_ycbcr_enabled(mali_device_physical(dev)) ? 4ull : 2ull) *
                   ps->descriptorCount;
       else if (ps->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
          slots += DIV_ROUND_UP((uint64_t)ps->descriptorCount, MALI_DESCRIPTOR_SIZE);

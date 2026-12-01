@@ -956,14 +956,18 @@ compile_tess_pipeline(struct mali_device *dev, VkPipelineCreateFlags2KHR flags,
                       struct stage *tcs, struct stage *tes, bool with_gs,
                       struct mali_tess_pipeline *tess)
 {
+   /* A draw using tessellation has PATCH_LIST topology even when the
+    * application sets the topology dynamically. Patch size and domain
+    * still have to be known when this pipeline is compiled. */
+   const bool patch_topology = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
+      (state->ia && state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
    if (!state->ts || !state->ts->patch_control_points ||
        state->ts->patch_control_points > 32 || (state->mv && state->mv->view_mask) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_DOMAIN_ORIGIN) ||
-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
-       !state->ia || state->ia->primitive_topology != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
+       !patch_topology)
       return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
-                       "tessellation lab requires a static patch topology and one view");
+                       "tessellation requires patch topology, a static patch size and domain, and one view");
 
    struct stage *stages[] = {vs, tcs, tes};
    for (unsigned i = 0; i < ARRAY_SIZE(stages); ++i) {
@@ -988,12 +992,8 @@ compile_tess_pipeline(struct mali_device *dev, VkPipelineCreateFlags2KHR flags,
       return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
 
    *tess = (struct mali_tess_pipeline) {
-      .vertex_outputs = vs->nir->info.outputs_written,
-      .control_outputs = poly_tcs_per_vertex_outputs(tcs->nir),
       .input_points = state->ts->patch_control_points,
       .output_points = control->tess.tcs_vertices_out,
-      .patch_constants = util_last_bit(control->patch_outputs_written),
-      .stride_el = poly_tcs_output_stride(tcs->nir) / 4,
       .domain = eval->tess._primitive_mode,
       .partitioning = eval->tess.spacing == TESS_SPACING_FRACTIONAL_ODD ?
          POLY_TESS_PARTITIONING_FRACTIONAL_ODD :
@@ -1005,11 +1005,15 @@ compile_tess_pipeline(struct mali_device *dev, VkPipelineCreateFlags2KHR flags,
    };
    tess->raster_mode = tess->point_mode ? MESA_PRIM_POINTS :
       tess->domain == TESS_PRIMITIVE_ISOLINES ? MESA_PRIM_LINES : MESA_PRIM_TRIANGLES;
-   if (!tess->stride_el || !mali_poly_lower_vertex(vs->nir) ||
-       !mali_poly_lower_tcs(tcs->nir) ||
+   struct mali_poly_tcs_layout control_layout;
+   if (!mali_poly_lower_vertex(vs->nir, &tess->vertex_outputs) ||
+       !mali_poly_lower_tcs(tcs->nir, &control_layout) || !control_layout.stride_el ||
        !(with_gs ? mali_poly_lower_tes_compute(tes->nir, &tess->eval_outputs) :
                    mali_poly_lower_tes_raster(tes->nir)))
       return vk_error(dev, VK_ERROR_INVALID_SHADER_NV);
+   tess->control_outputs = control_layout.vertex_outputs;
+   tess->patch_constants = control_layout.patch_constants;
+   tess->stride_el = control_layout.stride_el;
 
    VkResult result = poly_compile_stage(dev, vs, layout, NULL, true,
                                         "poly-tess-vertex-v1", &tess->vertex);
@@ -1195,9 +1199,7 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
       if (!tes) {
          result = stage_to_nir(dev, flags, vs);
          if (result != VK_SUCCESS) goto out;
-         nir_shader_gather_info(vs->nir, nir_shader_get_entrypoint(vs->nir));
-         poly_outputs = vs->nir->info.outputs_written;
-         if (!mali_poly_lower_vertex(vs->nir)) {
+         if (!mali_poly_lower_vertex(vs->nir, &poly_outputs)) {
             result = VK_ERROR_INVALID_SHADER_NV;goto out;
          }
          result = poly_compile_stage(dev, vs, layout, NULL, true, "poly-sw-vs-v1", &poly_vertex);

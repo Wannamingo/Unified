@@ -26,13 +26,8 @@
  *  - the vertex attributes and the varying buffers are rebuilt every draw,
  *    as panvk does: they depend on the vertex and instance counts;
  *  - indexed draws: Bifrost shades the vertex range [min, max] of the
- *    indices, which the jobs carry. panvk finds it on the GPU (libpan
- *    draw_helper.cl); here the CPU reads the indices from the index
- *    buffer's mapping (mali_cmd_state.c) when the draw is recorded, so they
- *    must be in place by then and stay unchanged until the draw has run
- *    (index_range lists the writes it cannot see). When the buffer lacks
- *    a CPU view or a recorded transfer writes its indices, reuse the
- *    indirect draw's GPU range calculation for the direct draw;
+ *    indices. Direct draws without an application range hint reuse the
+ *    indirect draw's GPU scan, so it reads the indices when the draw runs;
  *  - descriptor sets: each stage's tables come from the builder the
  *    dispatches use too (mali_jm_desc_v7.c). The vertex shader's images
  *    go behind its vertex attributes, the fragment shader's in the Tiler
@@ -61,9 +56,6 @@
 
 #include "mali_cmd_state.h"
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
 #include "panfrost/compiler/pan_nir.h"
 #include "util/blend.h"
@@ -490,9 +482,10 @@ emit_blend_descs(struct mali_cmd_buffer *cmd, void *out, uint32_t count, uint64_
 static uint64_t
 emit_viewport(struct mali_cmd_buffer *cmd)
 {
-   const VkViewport *vp = &cmd->vk.dynamic_graphics_state.vp.viewports[0];
    int minx, miny, maxx, maxy;
    mali_gfx_scissor_rect(cmd, &minx, &miny, &maxx, &maxy);
+   float min_depth, max_depth;
+   mali_gfx_viewport_depth_range(cmd, &min_depth, &max_depth);
 
    struct mali_ptr p = mali_cmd_alloc(cmd, pan_size(VIEWPORT), pan_alignment(VIEWPORT));
    if (!p.cpu)
@@ -502,8 +495,8 @@ emit_viewport(struct mali_cmd_buffer *cmd)
       cfg.scissor_minimum_y = CLAMP(miny, 0, UINT16_MAX);
       cfg.scissor_maximum_x = CLAMP(maxx, 0, UINT16_MAX);
       cfg.scissor_maximum_y = CLAMP(maxy, 0, UINT16_MAX);
-      cfg.minimum_z = MIN2(vp->minDepth, vp->maxDepth);
-      cfg.maximum_z = MAX2(vp->minDepth, vp->maxDepth);
+      cfg.minimum_z = MIN2(min_depth, max_depth);
+      cfg.maximum_z = MAX2(min_depth, max_depth);
    }
    return p.gpu;
 }
@@ -580,11 +573,8 @@ emit_varying_bufs(struct mali_cmd_buffer *cmd, const struct mali_jm_draw_tmpl *t
    for (unsigned i = 0; i < MALI_V7_VARY_BUF_COUNT; i++) {
       const uint64_t size =
          rec ? 0 : (uint64_t)dd->padded_count * di->instance_count * t->vary_stride[i];
-      if (rec) {
+      if (rec)
          rec->vary_stride[i] = t->vary_stride[i];
-         rec->vary_max[i] =
-            t->vary_stride[i] ? MALI_V7_IDRAW_ARENA_DATA / t->vary_stride[i] : UINT32_MAX;
-      }
       if (size) {
          if (size > UINT32_MAX)
             return false;
@@ -949,6 +939,8 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
    if (!mali_gfx_update_dirty(cmd, di, &dbk))
       return false;
    const struct mali_gfx_baked *bk = dbk ? dbk : &p->baked;
+   const bool g52 = (cmd->dev->kbase->props.product_id & 0xf00f) == 0x7002;
+   const bool lines = u_reduced_prim(bk->prim) == MESA_PRIM_LINES;
 
    /* A new raw vertex offset rebuilds the VS FAU block when the shader
     * reads it for gl_VertexIndex, or reads the noperspective mask, which
@@ -965,7 +957,9 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       t->prim0 = bk->tiler_flags;
       t->dcd0 = bk->dcd0[0];
       t->prim = bk->prim;
-      t->lines = u_reduced_prim(bk->prim) == MESA_PRIM_LINES;
+      if (g52 && (t->lines || lines))
+         d->dirty |= MALI_GFX_DIRTY_VS_FAU;
+      t->lines = lines;
       t->writes_psiz = bk->prim == MESA_PRIM_POINTS && p->vs->info.vs.writes_point_size;
       /* The bind block's three words are the baked position, varying and
        * fragment entries (mali_pipeline.c fill_bind): on v7 the first is
@@ -1033,6 +1027,17 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
    struct mali_graphics_sysvals sv;
    if (d->dirty & (MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU)) {
       mali_gfx_fill_sysvals(cmd, &sv);
+      const struct vk_dynamic_graphics_state *state =
+         dbk ? &cmd->vk.dynamic_graphics_state : &p->state;
+      if (g52 && lines && state->ms.rasterization_samples == VK_SAMPLE_COUNT_1_BIT &&
+          (state->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT ||
+           state->rs.line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR)) {
+         /* Break pixel-centre ties in the G52 rectangular rasterizer.
+          * The edges of an axis-aligned unit-width line can otherwise
+          * both be excluded. Bias the viewport by one 8-bit subpixel. */
+         sv.viewport[0].offset -= 0x1p-8f;
+         sv.viewport[1].offset -= 0x1p-8f;
+      }
       sv.vs.raw_vertex_offset = dd->raw_vertex_offset;
    }
    if (d->dirty & MALI_GFX_DIRTY_VS_FAU) {
@@ -1072,208 +1077,6 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
    }
 
    d->dirty = 0;
-   return true;
-}
-
-/* ---------------------------------------------------------------------- */
-/* Indexed draws: the vertex range                                         */
-
-/* The first of the n sorted, disjoint ranges r that ends at or after
- * addr; n if there is none. */
-static unsigned
-range_first_ending_at(const struct mali_v7_range *r, unsigned n, uint64_t addr)
-{
-   unsigned lo = 0, hi = n;
-   while (lo < hi) {
-      const unsigned mid = lo + (hi - lo) / 2;
-      if (r[mid].end < addr)
-         lo = mid + 1;
-      else
-         hi = mid;
-   }
-   return lo;
-}
-
-void
-mali_v7_note_buffer_write(struct mali_cmd_buffer *cmd, uint64_t addr, uint64_t size)
-{
-   if (!size)
-      return;
-   struct util_dynarray *a = &cmd->jm.buf_writes;
-   struct mali_v7_range *r = util_dynarray_begin(a);
-   const unsigned n = util_dynarray_num_elements(a, struct mali_v7_range);
-   struct mali_v7_range w = {addr, addr + size};
-
-   /* The ranges w overlaps or touches, [first, last), become one. */
-   const unsigned first = range_first_ending_at(r, n, w.start);
-   unsigned last = first;
-   for (; last < n && r[last].start <= w.end; last++) {
-      w.start = MIN2(w.start, r[last].start);
-      w.end = MAX2(w.end, r[last].end);
-   }
-   if (last == first) {
-      if (!util_dynarray_grow(a, struct mali_v7_range, 1)) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return;
-      }
-      r = util_dynarray_begin(a);
-      memmove(&r[first + 1], &r[first], (n - first) * sizeof(*r));
-   } else {
-      memmove(&r[first + 1], &r[last], (n - last) * sizeof(*r));
-      a->size -= (last - first - 1) * sizeof(*r);
-   }
-   r[first] = w;
-}
-
-/* Does a transfer recorded earlier in this command buffer write any of the
- * size bytes at addr (mali_v7_note_buffer_write)? */
-static inline bool
-buffer_written(const struct mali_cmd_buffer *cmd, uint64_t addr, uint64_t size)
-{
-   const unsigned n = util_dynarray_num_elements(&cmd->jm.buf_writes, struct mali_v7_range);
-   if (likely(!n) || !size)
-      return false;
-   /* Only the first range that ends past addr can overlap. */
-   const struct mali_v7_range *r = util_dynarray_begin(&cmd->jm.buf_writes);
-   const unsigned i = range_first_ending_at(r, n, addr + 1);
-   return i < n && r[i].start < addr + size;
-}
-
-/*
- * Min and max of n 16- or 32-bit indices, restart indices (all ones) left
- * out of the max when restart is on: the min needs no exclusion, a restart
- * index being the largest value, so a draw of nothing but restart indices
- * comes out with min > max. Index buffers are often in write-combined
- * memory (azahar's stream buffer), where every load goes to DRAM: the
- * loop issues eight 16-byte loads, which the compiler pairs into LDP,
- * before it uses any, so they are in flight together.
- */
-#if defined(__aarch64__)
-static void
-scan_u16(const uint16_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint32_t *max_out)
-{
-   uint16x8_t vmin = vdupq_n_u16(UINT16_MAX), vmax = vdupq_n_u16(0);
-   const uint16x8_t all = vdupq_n_u16(UINT16_MAX);
-   uint32_t i = 0;
-   for (; i + 64 <= n; i += 64) {
-      uint16x8_t v[8];
-      for (unsigned k = 0; k < 8; k++)
-         v[k] = vld1q_u16(idx + i + 8 * k);
-      for (unsigned k = 0; k < 8; k++) {
-         vmin = vminq_u16(vmin, v[k]);
-         /* A restart index counts as 0 for the max. */
-         vmax = vmaxq_u16(vmax, restart ? vbicq_u16(v[k], vceqq_u16(v[k], all)) : v[k]);
-      }
-   }
-   uint32_t min = vminvq_u16(vmin), max = vmaxvq_u16(vmax);
-   for (; i < n; i++) {
-      const uint32_t v = idx[i];
-      min = MIN2(min, v);
-      if (!restart || v != UINT16_MAX)
-         max = MAX2(max, v);
-   }
-   *min_out = min;
-   *max_out = max;
-}
-
-static void
-scan_u32(const uint32_t *idx, uint32_t n, bool restart, uint32_t *min_out, uint32_t *max_out)
-{
-   uint32x4_t vmin = vdupq_n_u32(UINT32_MAX), vmax = vdupq_n_u32(0);
-   const uint32x4_t all = vdupq_n_u32(UINT32_MAX);
-   uint32_t i = 0;
-   for (; i + 32 <= n; i += 32) {
-      uint32x4_t v[8];
-      for (unsigned k = 0; k < 8; k++)
-         v[k] = vld1q_u32(idx + i + 4 * k);
-      for (unsigned k = 0; k < 8; k++) {
-         vmin = vminq_u32(vmin, v[k]);
-         vmax = vmaxq_u32(vmax, restart ? vbicq_u32(v[k], vceqq_u32(v[k], all)) : v[k]);
-      }
-   }
-   uint32_t min = vminvq_u32(vmin), max = vmaxvq_u32(vmax);
-   for (; i < n; i++) {
-      const uint32_t v = idx[i];
-      min = MIN2(min, v);
-      if (!restart || v != UINT32_MAX)
-         max = MAX2(max, v);
-   }
-   *min_out = min;
-   *max_out = max;
-}
-#endif
-
-/*
- * The smallest and largest index of the draw, read from the index
- * buffer's CPU view (restart indices skipped when primitive restart is
- * on); *empty when no index is in bounds or every index is a restart index
- * (nothing to shade).
- *
- * The indices are read when the draw is recorded, not when it runs, so
- * they must be in the buffer by then and stay unchanged until the draw has
- * run: an index outside the range found here makes the Tiler job read
- * positions and varyings the Vertex job did not write. Two cases are
- * caught and returned as false for the GPU range calculation: an
- * index buffer without a CPU view, and indices that a transfer recorded
- * earlier in this command buffer writes (mali_v7_note_buffer_write), which
- * runs after this read. Other writes are not detected: by a shader, by
- * another command buffer that has not finished by this call, by the host
- * after it, or by a transfer recorded later in this command buffer when it
- * runs again. In host-cached memory that is not host-coherent, indices
- * the GPU wrote can also be read from stale CPU cache lines.
- */
-static bool
-index_range(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, bool restart,
-            uint32_t *min_out, uint32_t *max_out, bool *empty)
-{
-   const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
-   const struct mali_jm_draw_tmpl *t = &cmd->jm.draw;
-   const uint32_t size = d->ib.index_size;
-
-   *empty = false;
-   if (!t->ib_cpu || !size)
-      return false;
-   const uint64_t first = (uint64_t)di->first_index * size;
-   if (first >= d->ib.size) {
-      *empty = true;
-      return true;
-   }
-   /* Indices past the end of the bound range are left out of the scan. */
-   const uint32_t count = (uint32_t)MIN2(di->count, (d->ib.size - first) / size);
-   if (buffer_written(cmd, d->ib.addr + first, (uint64_t)count * size))
-      return false;
-   const uint8_t *base = t->ib_cpu + first;
-   uint32_t min = UINT32_MAX, max = 0;
-
-#define SCAN(T, RESTART)                                                       \
-   do {                                                                        \
-      const T *idx = (const T *)base;                                          \
-      for (uint32_t i = 0; i < count; i++) {                                   \
-         const uint32_t v = idx[i];                                            \
-         if (restart && v == (RESTART))                                        \
-            continue;                                                          \
-         min = MIN2(min, v);                                                   \
-         max = MAX2(max, v);                                                   \
-      }                                                                        \
-   } while (0)
-   switch (size) {
-   case 1: SCAN(uint8_t, 0xff); break;
-#if defined(__aarch64__)
-   /* Index buffer offsets are a multiple of the index size. */
-   case 2: scan_u16((const uint16_t *)base, count, restart, &min, &max); break;
-   default: scan_u32((const uint32_t *)base, count, restart, &min, &max); break;
-#else
-   case 2: SCAN(uint16_t, 0xffff); break;
-   default: SCAN(uint32_t, 0xffffffffu); break;
-#endif
-   }
-#undef SCAN
-   if (min > max) {
-      *empty = true;
-      return true;
-   }
-   *min_out = min;
-   *max_out = max;
    return true;
 }
 
@@ -1410,30 +1213,16 @@ draw_one_view(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    dd.vertex_range = di->count;
    dd.raw_vertex_offset = di->vertex_offset;
    if (di->indexed) {
-      /* The vertex range, from the indices in the buffer at this point
-       * of recording when they are readable. */
-      uint32_t min, max;
-      bool empty = false, ok = true;
       const bool hinted = cmd->jm.idx_hint.set && cmd->jm.idx_hint.ib == d->ib.addr &&
                           cmd->jm.idx_hint.first == di->first_index &&
                           cmd->jm.idx_hint.count == di->count;
       cmd->jm.idx_hint.set = false;
-      if (hinted) {
-         /* vkCmdSetIndexRangeMALISX2: the application's range. */
-         min = cmd->jm.idx_hint.min;
-         max = cmd->jm.idx_hint.max;
-      } else {
-         const uint64_t t_scan = unlikely(mali_cpuprof_on) ? os_time_get_nano() : 0;
-         ok = index_range(cmd, di, st->ia.primitive_restart_enable, &min, &max, &empty);
-         if (unlikely(t_scan))
-            mali_cpuprof_part(MALI_CPUPROF_IDXSCAN, t_scan);
-      }
-      if (!ok) {
+      if (!hinted) {
          draw_gpu_indexed(cmd, di);
          return;
       }
-      if (empty)
-         return;
+      /* vkCmdSetIndexRangeMALISX2: the application's range. */
+      const uint32_t min = cmd->jm.idx_hint.min, max = cmd->jm.idx_hint.max;
       dd.vertex_range = max - min + 1;
       dd.raw_vertex_offset = (int32_t)min + di->vertex_offset;
       dd.indices = d->ib.addr + (uint64_t)di->first_index * d->ib.index_size;
@@ -1635,7 +1424,7 @@ MALI_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount
  * that reads the command when it runs and writes what depends on it: the
  * vertex range and instance count in both jobs' Invocation and Draw
  * descriptors, the varying buffers (taken from the command buffer's varying
- * arena, mali_v7_idraw_arena), the Tiler job's index count, index pointer
+ * arena, mali_v7_idraw_arena_init), the Tiler job's index count, index pointer
  * and base vertex offset, the vertex buffers' instance divisors and the
  * per-instance attributes' offsets (emit_attrib_buf_indirect), and the
  * vertex shader's first_vertex, base_instance and raw_vertex_offset in the
@@ -1644,8 +1433,8 @@ MALI_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount
  *
  * An indexed draw's vertex range is [min, max] of its indices: a
  * MALI_META_INDEX_MINMAX job reads them on the GPU in front of the patch
- * job, so nothing reads them on the CPU and the index buffer may be written
- * by earlier GPU work (the CPU scan of direct draws cannot see that).
+ * job at execution. This also handles direct draws whose indices are
+ * populated after command recording.
  *
  * The jobs, in the open batch's vtc chain: the draw's descriptor and
  * uniform word copies as for a direct draw; the min/max job (indexed); the
@@ -1665,6 +1454,7 @@ struct idraw_call {
    uint32_t draws;      /* drawCount, or maxDrawCount */
    uint64_t count;      /* the draw count, 0 for the plain forms */
    uint32_t first_draw_id;
+   uint32_t direct_index_count; /* 0 when the command is only known on the GPU */
    bool indexed;
 };
 
@@ -1731,8 +1521,7 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
       return;
    if (!emit_varying_bufs(cmd, t, &di, &dd, &rec))
       goto oom;
-   struct mali_cmd_slab *arena = mali_v7_idraw_arena(cmd);
-   if (!arena)
+   if (!mali_v7_idraw_arena_init(cmd))
       return;
 
    const bool tiling = draw_needs_tiler(t, st, &cmd->vk.dynamic_graphics_state.vp.scissors[0]);
@@ -1763,8 +1552,11 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    rec.raw_vertex_offset = vs_sysval_addr(
       vs, t->vs_fau, offsetof(struct mali_graphics_sysvals, vs.raw_vertex_offset));
    rec.minmax = mm.gpu;
-   rec.arena = arena->bo.gpu_va;
-   rec.arena_size = MALI_V7_IDRAW_ARENA_DATA;
+   rec.arena = cmd->jm.idraw_arena.gpu_va;
+   rec.arena_header = cmd->jm.idraw_header.gpu;
+   rec.arena_size = cmd->jm.idraw_arena.size;
+   for (unsigned j = 0; j < MALI_V7_VARY_BUF_COUNT; ++j)
+      rec.vary_max[j] = rec.vary_stride[j] ? rec.arena_size / rec.vary_stride[j] : UINT32_MAX;
    rec.prim_verts = mesa_vertices_per_prim(t->prim);
    uint32_t inv1;
    memcpy(&inv1, (const uint8_t *)&invocation + 4, sizeof(inv1));
@@ -1805,9 +1597,9 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
       memcpy(mm.cpu, init, sizeof(init));
       mali_jm_cmd_note_reset(cmd, mm.cpu, init, sizeof(init));
       const uint32_t elems = (uint32_t)MIN2(d->ib.size / d->ib.index_size, UINT32_MAX);
-      /* 1024 indices an invocation, more when the buffer needs more than
-       * 65535 workgroups of 64. */
-      const uint32_t per = MAX2(1024u, DIV_ROUND_UP(elems, 65535u * 64u));
+      const uint32_t work = call->direct_index_count ? call->direct_index_count : elems;
+      /* Direct draws need workgroups only for their own index count. */
+      const uint32_t per = MAX2(1024u, DIV_ROUND_UP((uint64_t)work, 65535u * 64u));
       const struct mali_meta_minmax_push push = {
          .indices = d->ib.addr,
          .cmd = rec.cmd,
@@ -1817,7 +1609,9 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
          .index_shift = rec.index_shift,
          .restart = st->ia.primitive_restart_enable,
       };
-      const uint32_t groups[3] = {MAX2(DIV_ROUND_UP(DIV_ROUND_UP(elems, per), 64u), 1u), 1, 1};
+      const uint32_t groups[3] = {
+         MAX2(DIV_ROUND_UP(DIV_ROUND_UP((uint64_t)work, per), 64u), 1u), 1, 1,
+      };
       if (!MALI_PER_ARCH(jm_cmd_meta_job)(cmd, c, MALI_META_INDEX_MINMAX, &push, sizeof(push),
                                           groups, pending, 0, 0, &minmax))
          goto fail;
@@ -1872,11 +1666,16 @@ oom:
 static void
 draw_gpu_indexed(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 {
-   if (!cmd->gfx.draw.ib.size || !cmd->gfx.draw.ib.index_size)
+   const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   if (!d->ib.index_size)
       return;
+   const uint32_t elems = d->ib.size / d->ib.index_size;
+   if (di->first_index >= elems)
+      return;
+   const uint32_t count = MIN2(di->count, elems - di->first_index);
 
    const VkDrawIndexedIndirectCommand args = {
-      .indexCount = di->count,
+      .indexCount = count,
       .instanceCount = di->instance_count,
       .firstIndex = di->first_index,
       .vertexOffset = di->vertex_offset,
@@ -1892,6 +1691,7 @@ draw_gpu_indexed(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       .stride = sizeof(args),
       .draws = 1,
       .first_draw_id = di->draw_id,
+      .direct_index_count = count,
       .indexed = true,
    };
    draw_indirect(cmd, &call, 0);
@@ -1996,11 +1796,11 @@ MALI_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuff
 /*
  * vkCmdSetIndexRangeMALISX2 (malisx2's own, from vkGetDeviceProcAddr):
  * the application gives the index range of its next indexed draw, which
- * it knows from building the indices, and the draw skips reading them
- * back (index_range). The hint names the draw by the index buffer bound
+ * it knows from building the indices, and the draw skips the GPU scan.
+ * The hint names the draw by the index buffer bound
  * now, the first index and the count. Only the next indexed draw can take
  * it: if that one is another draw (a layer's own), the hint is dropped,
- * not taken for it, and the draw it named scans its indices as before.
+ * not taken for it, and the draw it named scans its indices on the GPU.
  *
  * Every index of that draw must be in [minIndex, maxIndex], the
  * primitive restart index left out as the scan leaves it out (0xFFFF or

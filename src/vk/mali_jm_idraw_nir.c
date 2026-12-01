@@ -218,17 +218,24 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
    nir_def *indexed = nir_ine_imm(&b, REC32(&b, rec, indexed), 0);
    const struct idraw_params p = load_params(&b, rec, indexed);
 
-   nir_def *job = REC64(&b, rec, job);
-   set_job_type(&b, job, p.draws, MALI_JOB_TYPE_MALLOC_VERTEX);
+   nir_def *limit = REC64(&b, rec, index_limit);
+   nir_def *first = nir_u2u64(&b, p.first);
+   nir_def *remaining = nir_isub(&b, limit, nir_umin(&b, limit, first));
+   nir_def *bounded = nir_u2u32(&b, nir_umin(&b, nir_u2u64(&b, p.count), remaining));
+   nir_def *count = nir_bcsel(&b, indexed, bounded, p.count);
+   nir_def *draws = nir_iand(&b, p.draws, nir_ine_imm(&b, count, 0));
 
-   nir_push_if(&b, p.draws);
+   nir_def *job = REC64(&b, rec, job);
+   set_job_type(&b, job, draws, MALI_JOB_TYPE_MALLOC_VERTEX);
+
+   nir_push_if(&b, draws);
    {
       store32(&b, p.vertex_offset, job, MV_PRIM + 4);
-      store32(&b, p.count, job, MV_PRIM + 12);
+      store32(&b, count, job, MV_PRIM + 12);
       store32(&b, p.instances, job, MV_INSTANCES);
       nir_push_if(&b, indexed);
       {
-         nir_def *off = nir_ishl(&b, nir_u2u64(&b, p.first), REC32(&b, rec, index_shift));
+         nir_def *off = nir_ishl(&b, first, REC32(&b, rec, index_shift));
          nir_store_global(&b, nir_iadd(&b, REC64(&b, rec, indices), off),
                           nir_iadd_imm(&b, job, MV_INDICES), .write_mask = 1, .align_mul = 8);
       }
@@ -353,13 +360,14 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
       size[i] = nir_imul(&b, verts, stride);
       start[i] = total;
       total = nir_iadd(&b, total, nir_iand_imm(&b, nir_iadd_imm(&b, size[i], 63), ~63u));
+      fits = nir_iand(&b, fits, nir_uge(&b, total, start[i]));
    }
 
-   nir_def *arena = REC64(&b, rec, arena);
+   nir_def *arena_header = REC64(&b, rec, arena_header);
    nir_def *no = nir_imm_false(&b), *zero = nir_imm_int(&b, 0);
    nir_push_if(&b, nir_iand(&b, p.draws, fits));
    nir_def *ok;
-   nir_def *at = arena_take(&b, arena, total, REC32(&b, rec, arena_size), &ok);
+   nir_def *at = arena_take(&b, arena_header, total, REC32(&b, rec, arena_size), &ok);
    nir_pop_if(&b, NULL);
    ok = nir_if_phi(&b, ok, no);
    at = nir_if_phi(&b, at, zero);
@@ -367,7 +375,7 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
    /* A draw that draws but does not fit is counted. */
    nir_push_if(&b, nir_iand(&b, p.draws, nir_inot(&b, ok)));
    nir_global_atomic(&b, 32,
-                     nir_iadd_imm(&b, arena, offsetof(struct mali_jm_idraw_arena_hdr, dropped)),
+                     nir_iadd_imm(&b, arena_header, offsetof(struct mali_jm_idraw_arena_hdr, dropped)),
                      nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
    nir_pop_if(&b, NULL);
 
@@ -381,7 +389,7 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
 
    nir_push_if(&b, ok);
    {
-      nir_def *data = nir_iadd_imm(&b, arena, MALI_IDRAW_ARENA_HDR);
+      nir_def *data = REC64(&b, rec, arena);
       nir_def *addr[MALI_V7_VARY_BUF_COUNT];
       nir_def *vary_bufs = REC64(&b, rec, vary_bufs);
       for (unsigned i = 0; i < MALI_V7_VARY_BUF_COUNT; i++) {
@@ -497,7 +505,7 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
  * The smallest and largest index of a VkDrawIndexedIndirectCommand
  * (panvk's panlib_draw_index_minmax_search_helper): each invocation reads
  * per_thread indices, from firstIndex + its id x per_thread, the count
- * clamped to the bound buffer as the CPU scan of direct draws clamps it,
+ * clamped to the bound buffer,
  * and folds its result in with atomic min and max. The result words start
  * as {~0, 0} (the command buffer restores them before every run), so a
  * draw with no index in the buffer, or only restart indices, ends with

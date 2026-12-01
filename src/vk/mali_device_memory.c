@@ -145,6 +145,50 @@ import_dmabuf(struct mali_device *dev, struct mali_device_memory *mem, int fd)
    return VK_SUCCESS;
 }
 
+VkResult
+mali_wsi_import_dmabuf(struct mali_device *dev, struct mali_image *image,
+                      int dmabuf_fd, VkDeviceSize size)
+{
+   int fd = fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+   if (fd < 0) {
+      const int err = errno;
+      mesa_loge("Unified: WSI: cannot duplicate the gralloc buffer's fd %d: %s",
+                dmabuf_fd, strerror(err));
+      return vk_error(dev, err == EMFILE ? VK_ERROR_TOO_MANY_OBJECTS :
+                           err == EBADF ? VK_ERROR_INVALID_EXTERNAL_HANDLE :
+                                          VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   /* This private import can also be allocated by BindImageMemory2.
+    * Allocate it at device scope in both cases. */
+   struct mali_device_memory *mem =
+      vk_zalloc(&dev->vk.alloc, sizeof(*mem), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!mem) {
+      close(fd);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   vk_object_base_init(&dev->vk, &mem->vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   struct mali_physical_device *pdev = mali_device_physical(dev);
+   mem->vk.size = size;
+   mem->vk.memory_type_index = MALI_MEMORY_TYPE_UNCACHED;
+   mem->vk.import_handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+   mem->props = pdev->memory.memoryTypes[MALI_MEMORY_TYPE_UNCACHED].propertyFlags;
+   mem->dmabuf_fd = -1;
+
+   VkResult result = import_dmabuf(dev, mem, fd);
+   if (result != VK_SUCCESS) {
+      vk_device_memory_destroy(&dev->vk, NULL, &mem->vk);
+      close(fd);
+      return result;
+   }
+   p_atomic_add(pdev->process_heap_used, (int64_t)mem->bo.size);
+   image->wsi_mem = mem;
+   image->mem = mem;
+   image->mem_offset = 0;
+   image->base = mali_device_memory_gpu_va(mem, 0);
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
                     const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMem)
@@ -175,7 +219,10 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
    if ((ahb_info && ahb_info->buffer) || (ahb_export &&
        (ahb_export->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID))) {
-      if (mali_android_buffer_available())
+      const VkMemoryDedicatedAllocateInfo *d =
+         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+      if (mali_android_buffer_available() ||
+          (d && d->image && mali_android_ahb_images_available()))
          return mali_android_allocate_memory(dev, pAllocateInfo, pAllocator, pMem);
       if (!ahb_info || !ahb_info->buffer || (ahb_export && ahb_export->handleTypes))
          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -186,8 +233,6 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       VkImportMemoryFdInfoKHR fdi = {
          .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
          .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = fd};
-      const VkMemoryDedicatedAllocateInfo *d =
-         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
       const VkMemoryAllocateFlagsInfo *fl =
          vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
       VkMemoryDedicatedAllocateInfo ded;

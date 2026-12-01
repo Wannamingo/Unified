@@ -57,6 +57,7 @@
 #include <string.h>
 
 #include "nir_builder.h"
+#include "nir_deref.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "panfrost/compiler/bifrost/bifrost_compile.h"
 #include "panfrost/compiler/pan_nir.h"
@@ -1464,6 +1465,7 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
    }
 
 
+   const uint32_t product = dev->kbase->props.product_id & 0xf00f;
 #if PAN_ARCH < 9
    /* Bifrost reads a multisampled storage image as a 3D one, samples
     * folded into Z. Before the descriptor lowering, which lowers the
@@ -1472,12 +1474,15 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
 
    /* Per-type descriptor tables (mali_shader.h). */
    if (!mali_nir_lower_descriptors_v7(nir, rs, ssbo_addr_format(rs), info->layout, &s->desc,
-                                      &s->v7)) {
+                                      &s->v7, product == 0x7002)) {
       s->v7.failed = true;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 #else
-   VkResult result = mali_nir_lower_descriptors(nir, rs, info->layout, &s->desc);
+   const bool mirror_offset_phase =
+      (PAN_ARCH == 9 && (product == 0x9001 || product == 0x9003)) ||
+      (PAN_ARCH == 11 && product == 0xb003);
+   VkResult result = mali_nir_lower_descriptors(nir, rs, info->layout, &s->desc, mirror_offset_phase);
    if (result != VK_SUCCESS)
       return result;
 #endif
@@ -1547,7 +1552,16 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
       struct nir_lower_non_uniform_access_options opts = {
          .types = non_uniform_types,
       };
+#if PAN_ARCH < 9
+      bool needs_waterfall = false;
+      NIR_PASS(needs_waterfall, nir, nir_lower_non_uniform_access, &opts);
+      if (needs_waterfall && mali_physical_device_limited_clper(mali_device_physical(dev)))
+         return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "the %s shader needs divergent resource indices or texel offsets",
+                          mesa_shader_stage_name(nir->info.stage));
+#else
       NIR_PASS(_, nir, nir_lower_non_uniform_access, &opts);
+#endif
    }
 
 #if PAN_ARCH >= 9
@@ -1584,6 +1598,67 @@ io_type_size(const struct glsl_type *type, bool bindless)
 {
    return glsl_count_attribute_slots(type, false);
 }
+
+#if PAN_ARCH == 7
+/* On G52, divergent branches generated for explicit sample interpolation
+ * can return an incorrect sample. Evaluate small arrays in the original
+ * block and select the constant-index result per invocation. */
+static bool
+lower_g52_indirect_sample_interp(nir_builder *b, nir_intrinsic_instr *intr,
+                                 UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_interp_deref_at_sample)
+      return false;
+
+   nir_deref_instr *leaf = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(leaf, nir_var_shader_in))
+      return false;
+
+   nir_deref_instr *array = NULL;
+   nir_deref_instr *base = leaf;
+   while (base && base->deref_type != nir_deref_type_var) {
+      if (base->deref_type == nir_deref_type_array && !nir_src_is_const(base->arr.index)) {
+         if (array)
+            return false;
+         array = base;
+      }
+      base = nir_deref_instr_parent(base);
+   }
+   if (!base || !array)
+      return false;
+
+   nir_deref_instr *parent = nir_deref_instr_parent(array);
+   unsigned length = glsl_get_length(parent->type);
+   if (!length || length > 16)
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, leaf, NULL);
+   nir_deref_instr **tail = path.path;
+   while (*tail != array)
+      tail++;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *selected = NULL;
+   for (unsigned i = 0; i < length; i++) {
+      nir_deref_instr *direct = nir_build_deref_array_imm(b, parent, i);
+      for (nir_deref_instr **deref = tail + 1; *deref; deref++)
+         direct = nir_build_deref_follower(b, direct, *deref);
+
+      nir_intrinsic_instr *sample = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      sample->src[0] = nir_src_for_ssa(&direct->def);
+      nir_builder_instr_insert(b, &sample->instr);
+      if (selected)
+         selected = nir_bcsel(b, nir_ieq_imm(b, array->arr.index.ssa, i), &sample->def, selected);
+      else
+         selected = &sample->def;
+   }
+   nir_deref_path_finish(&path);
+   nir_def_rewrite_uses(&intr->def, selected);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+#endif
 
 static void
 lower_nir_io(nir_shader *nir)
@@ -1875,8 +1950,8 @@ reads_coverage(const nir_instr *instr)
  * Without alpha-to-coverage, ATEST's alpha is not used: give it 0 so it
  * does not wait for the colour, and move it (with the coverage read) to
  * just after the last discard when every discard is in the shader's
- * top-level code, as the blob does, so the depth/stencil unit gets the
- * final coverage while the colour is still being computed.
+ * top-level code and depth/stencil may kill fragments early. This lets
+ * the depth/stencil unit consume the final coverage before colour is ready.
  */
 static void
 place_atest_early(nir_shader *nir)
@@ -1896,13 +1971,22 @@ place_atest_early(nir_shader *nir)
    if (!atest)
       return;
 
+   nir_builder b = nir_builder_at(nir_before_instr(&atest->instr));
+   nir_src_rewrite(&atest->src[1], nir_imm_float(&b, 0.0f));
+
+   /* With late tests, depth/stencil rejection must occur after storage
+    * writes and atomics from the shader have taken effect. */
+   if (nir->info.writes_memory && !nir->info.fs.early_fragment_tests)
+      return;
+
    /* The last discard or coverage read before the ATEST (other than the
     * ATEST's own coverage read). */
+   nir_instr *cov = nir_def_instr(atest->src[0].ssa);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr == &atest->instr)
             goto found;
-         if (instr == nir_def_instr(atest->src[0].ssa))
+         if (instr == cov)
             continue;
          if (is_demote(instr) || reads_coverage(instr)) {
             if (block->cf_node.parent != &impl->cf_node)
@@ -1912,11 +1996,6 @@ place_atest_early(nir_shader *nir)
       }
    }
 found:
-
-   nir_builder b = nir_builder_at(nir_before_instr(&atest->instr));
-   nir_src_rewrite(&atest->src[1], nir_imm_float(&b, 0.0f));
-
-   nir_instr *cov = nir_def_instr(atest->src[0].ssa);
    if (nested_demote || atest->instr.block->cf_node.parent != &impl->cf_node ||
        cov->type != nir_instr_type_intrinsic ||
        nir_instr_as_intrinsic(cov)->intrinsic != nir_intrinsic_load_cumulative_coverage_pan)
@@ -2494,12 +2573,17 @@ shader_upload(struct mali_device *dev, struct mali_shader *s)
    }
 
    /* Vertex: position for points, position for everything else (the
-    * point-size write patched out), then the varying shader. */
+    * point-size write patched out), then the varying shader. v12 compiles
+    * position and varyings into one program (IDVS2, panvk's all_points and
+    * all_triangles), so both slots are that program and there is no
+    * varying shader. */
    const uint64_t pos_offsets[2] = { 0, s->info.vs.no_psiz_offset };
    for (unsigned i = 0; i < 2; i++) {
       pan_pack(&spds[i], SHADER_PROGRAM, cfg) {
          cfg.stage = MALI_SHADER_STAGE_VERTEX;
+#if PAN_ARCH < 12
          cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
+#endif
          cfg.register_allocation = register_allocation(s->info.work_reg_count);
          cfg.binary = code + pos_offsets[i];
          cfg.preload.r48_r63 = s->info.preload >> 48;
@@ -2508,6 +2592,7 @@ shader_upload(struct mali_device *dev, struct mali_shader *s)
       s->spd[MALI_SPD_POS_POINTS + i] = s->spd_mem.gpu_va + i * MALI_SPD_SIZE;
    }
 
+#if PAN_ARCH < 12
    if (s->info.vs.secondary_enable) {
       pan_pack(&spds[2], SHADER_PROGRAM, cfg) {
          cfg.stage = MALI_SHADER_STAGE_VERTEX;
@@ -2520,6 +2605,7 @@ shader_upload(struct mali_device *dev, struct mali_shader *s)
       }
       s->spd[MALI_SPD_VARYING] = s->spd_mem.gpu_va + 2 * MALI_SPD_SIZE;
    }
+#endif
 
    return VK_SUCCESS;
 #endif /* PAN_ARCH >= 9 */
@@ -2657,6 +2743,9 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       }
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       lower_nir_io(nir);
+      /* The backend clamps the lower bound. Also enforce the Vulkan
+       * maximum before exporting point size to the hardware. */
+      NIR_PASS(_, nir, nir_lower_point_size, 0.0f, MALI_MAX_POINT_SIZE);
       NIR_PASS(_, nir, nir_opt_constant_folding);
 
       pan_varying_collect_formats(&varying_layout, nir, inputs.arch);
@@ -2693,6 +2782,11 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       }
 
       nir_assign_io_var_locations(nir, nir_var_shader_out);
+#if PAN_ARCH == 7
+      if ((dev->kbase->props.product_id & 0xf00f) == 0x7002)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_g52_indirect_sample_interp,
+                  nir_metadata_control_flow, NULL);
+#endif
       lower_nir_io(nir);
       if (!MALI_PER_ARCH(shader_fs_keeps_dual_source)(dev, state) &&
           nir_shader_intrinsics_pass(nir, drop_dual_source_output,

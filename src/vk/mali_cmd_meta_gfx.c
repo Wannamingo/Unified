@@ -67,7 +67,12 @@
 #include "pan_format.h"
 #endif
 
-#define META_FS_CACHE_SIZE 64
+#define META_FS_CACHE_INITIAL_CAPACITY 64
+
+struct mali_meta_fs_entry {
+   struct mali_meta_fs_key key;
+   struct mali_shader *shader;
+};
 
 struct mali_meta_gfx {
 #if PAN_ARCH < 9
@@ -80,11 +85,8 @@ struct mali_meta_gfx {
    struct mali_shader *copy[2][8];   /* [source is a texture][block size slot] */
 #endif
    struct mali_shader *copy_quad[3]; /* [log2 block bytes] */
-   unsigned count;
-   struct {
-      struct mali_meta_fs_key key;
-      struct mali_shader *shader;
-   } e[META_FS_CACHE_SIZE];
+   size_t count, capacity;
+   struct mali_meta_fs_entry *fs;
 };
 
 static nir_def *
@@ -468,6 +470,24 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
    return b->shader;
 }
 
+static bool
+meta_fs_reserve_entry(struct mali_meta_gfx *mg)
+{
+   if (mg->count < mg->capacity)
+      return true;
+
+   if (mg->capacity > SIZE_MAX / sizeof(*mg->fs) / 2)
+      return false;
+   const size_t capacity = mg->capacity ? mg->capacity * 2 : META_FS_CACHE_INITIAL_CAPACITY;
+   struct mali_meta_fs_entry *entries = realloc(mg->fs, capacity * sizeof(*entries));
+   if (!entries)
+      return false;
+
+   mg->fs = entries;
+   mg->capacity = capacity;
+   return true;
+}
+
 const struct mali_shader *
 MALI_PER_ARCH(meta_fs_get)(struct mali_cmd_buffer *cmd, const struct mali_meta_fs_key *key)
 {
@@ -479,14 +499,16 @@ MALI_PER_ARCH(meta_fs_get)(struct mali_cmd_buffer *cmd, const struct mali_meta_f
       dev->meta_gfx = calloc(1, sizeof(struct mali_meta_gfx));
    struct mali_meta_gfx *mg = dev->meta_gfx;
    if (mg) {
-      for (unsigned i = 0; i < mg->count; i++) {
-         if (!memcmp(&mg->e[i].key, key, sizeof(*key))) {
-            s = mg->e[i].shader;
+      for (size_t i = 0; i < mg->count; i++) {
+         if (!memcmp(&mg->fs[i].key, key, sizeof(*key))) {
+            s = mg->fs[i].shader;
             break;
          }
       }
    }
-   if (mg && !s && mg->count < META_FS_CACHE_SIZE) {
+   /* A command buffer can still reference any cached shader. Keep the
+    * shaders alive until device teardown and grow only the entry array. */
+   if (mg && !s && meta_fs_reserve_entry(mg)) {
       nir_shader *nir = build_fs(dev, key);
       MALI_PER_ARCH(shader_preprocess)(dev, nir);
 
@@ -509,9 +531,7 @@ MALI_PER_ARCH(meta_fs_get)(struct mali_cmd_buffer *cmd, const struct mali_meta_f
       _mesa_blake3_final(&h, hash);
 
       if (MALI_PER_ARCH(shader_compile)(dev, &info, hash, &s) == VK_SUCCESS) {
-         mg->e[mg->count].key = *key;
-         mg->e[mg->count].shader = s;
-         mg->count++;
+         mg->fs[mg->count++] = (struct mali_meta_fs_entry){ .key = *key, .shader = s };
       } else {
          s = NULL;
       }
@@ -535,8 +555,9 @@ MALI_PER_ARCH(meta_gfx_finish)(struct mali_device *dev)
    }
    for (unsigned i = 0; i < ARRAY_SIZE(mg->copy_quad); i++)
       MALI_PER_ARCH(shader_unref)(dev, mg->copy_quad[i]);
-   for (unsigned i = 0; i < mg->count; i++)
-      MALI_PER_ARCH(shader_unref)(dev, mg->e[i].shader);
+   for (size_t i = 0; i < mg->count; i++)
+      MALI_PER_ARCH(shader_unref)(dev, mg->fs[i].shader);
+   free(mg->fs);
 #if PAN_ARCH < 9
    for (unsigned i = 0; i < ARRAY_SIZE(mg->copy_tex_fmt); i++)
       MALI_PER_ARCH(shader_unref)(dev, mg->copy_tex_fmt[i]);
@@ -894,8 +915,10 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
 #if PAN_ARCH >= 10
       cfg.flags_2.write_mask = written;
       cfg.flags_2.read_mask = 0;
+#if PAN_ARCH >= 11
       cfg.flags_2.no_shader_depth_read = true;
       cfg.flags_2.no_shader_stencil_read = true;
+#endif
 #else
       /* A full-screen job's draw takes its vertex packet as a Malloc
        * Vertex draw does (Mesa's v9 jm_emit_tiler_draw); frame shaders
@@ -905,12 +928,22 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
       cfg.blend = blend;
       cfg.blend_count = blend_count;
       cfg.depth_stencil = zsd.gpu;
+#if PAN_ARCH >= 12
+      /* The fragment stage's own fields (panvk v12 cmd_draw_rects); the
+       * depth range left the descriptor with the Viewport. */
+      cfg.fragment_resources = table.gpu | 4;
+      cfg.fragment_shader = fs->spd[MALI_SPD_MAIN];
+      cfg.thread_storage = r->tsd;
+      cfg.fragment_fau.pointer = fau & BITFIELD64_MASK(56);
+      cfg.fragment_fau.count = fs->fau.total_count;
+#else
       cfg.maximum_z = 1.0f;
       cfg.shader.resources = table.gpu | 4;
       cfg.shader.shader = fs->spd[MALI_SPD_MAIN];
       cfg.shader.thread_storage = r->tsd;
       cfg.shader.fau = fau & BITFIELD64_MASK(56);
       cfg.shader.fau_count = fs->fau.total_count;
+#endif
    }
    return true;
 #endif /* PAN_ARCH >= 9 */

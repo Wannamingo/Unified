@@ -360,7 +360,11 @@ struct mali_gfx_draw_state {
 
    struct {
       uint64_t addr;
+#if PAN_ARCH == 9
+      uint64_t size;
+#else
       uint32_t size;
+#endif
       uint32_t index_size;          /* bytes, 0 when none bound */
    } ib;
 
@@ -383,12 +387,12 @@ struct mali_gfx_draw_state {
    /* Descriptor sets bound since each stage's table was built. */
    uint32_t vs_sets_dirty, fs_sets_dirty;
 
-   /* What the IDVS staging registers 0..63 hold, per 32-bit register,
-    * where regs_valid says it is known: a draw writes only the registers
-    * whose value changes. Only mali_cmd_draw.c writes these registers;
-    * anything else that does clears regs_valid. */
-   uint64_t regs_valid;
-   uint32_t regs[64];
+   /* What the IDVS staging registers hold (0..63 on v10 and v11, 0..65 on
+    * v12), per 32-bit register, where regs_valid says it is known: a draw
+    * writes only the registers whose value changes. Only mali_cmd_draw.c
+    * writes these registers; anything else that does clears regs_valid. */
+   BITSET_DECLARE(regs_valid, 66);
+   uint32_t regs[66];
 
    /* The pipeline's words repacked with this command buffer's dynamic
     * state, for pipelines whose baked words depend on it. */
@@ -546,7 +550,7 @@ MALI_PER_ARCH_DECL(uint64_t, cmd_gfx_fau,
                     const void *sysvals, const void *push, uint32_t push_size));
 
 /* The same block written at out, whose GPU address is self, for blocks the
- * caller allocates itself (v11 indirect draws: one per draw). */
+ * caller allocates itself (v10/v11 indirect draws: one per draw). */
 #if !defined(PAN_ARCH) || PAN_ARCH >= 10
 MALI_PER_ARCH_DECL(void, gfx_fau_fill,
                    (const struct mali_shader *s, const void *sysvals, const void *push,
@@ -556,8 +560,10 @@ MALI_PER_ARCH_DECL(void, gfx_fau_fill,
 /* ---------------------------------------------------------------------- */
 /* mali_cmd_draw.c                                                         */
 
-/* Set RUN_IDVS bit 55 (default true; tests only change it). */
+#if defined(PAN_ARCH) && PAN_ARCH >= 11
+/* Set RUN_IDVS bit 55 (v11 only; default true; tests only change it). */
 extern bool mali_idvs_bit55;
+#endif
 
 /* A primitive barrier inside the render pass (by-region dependencies). */
 MALI_PER_ARCH_DECL(void, cmd_fb_barrier, (struct mali_cmd_buffer *cmd));

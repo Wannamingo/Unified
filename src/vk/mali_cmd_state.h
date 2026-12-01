@@ -47,7 +47,7 @@
 #define MALI_CMD_STATE_H
 
 #ifndef PAN_ARCH
-#define PAN_ARCH MALI_PAN_ARCH
+#error "mali_cmd_state.h is for code built per arch"
 #endif
 
 #if PAN_ARCH >= 10
@@ -415,6 +415,41 @@ mali_compute_tsd(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
 /* ---------------------------------------------------------------------- */
 /* Graphics: FAU (the block itself is mali_cmd_gfx_fau, in mali_cmd_state.c) */
 
+/* Same minimum span as PanVK's post-transform depth clipping workaround. */
+#define MALI_MIN_DEPTH_CLIP_RANGE 37.7e-6f
+
+static inline bool
+mali_gfx_viewport_depth_is_narrow(const VkViewport *vp)
+{
+   return fabsf(vp->maxDepth - vp->minDepth) < MALI_MIN_DEPTH_CLIP_RANGE;
+}
+
+static inline void
+mali_gfx_viewport_depth_range(const struct mali_cmd_buffer *cmd,
+                              float *min_depth, float *max_depth)
+{
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkViewport *vp = &dyn->vp.viewports[0];
+   *min_depth = vp->minDepth;
+   *max_depth = vp->maxDepth;
+   if (!mali_gfx_viewport_depth_is_narrow(vp))
+      return;
+
+   const struct mali_graphics_pipeline *p = cmd->gfx.draw.pipeline;
+   const struct vk_rasterization_state *rs = p->bind.dynamic ? &dyn->rs : &p->state.rs;
+   if (!vk_rasterization_state_depth_clip_enable(rs))
+      return;
+
+   /* Vertex shaders apply the viewport before the hardware clips depth.
+    * A zero scale erases the distinction between inside and outside.
+    * Widen the range used by both stages, preserving its direction. */
+   const float half = 0.5f * MALI_MIN_DEPTH_CLIP_RANGE;
+   const float center = CLAMP(0.5f * (*min_depth + *max_depth), half, 1.0f - half);
+   const float signed_half = *min_depth <= *max_depth ? half : -half;
+   *min_depth = center - signed_half;
+   *max_depth = center + signed_half;
+}
+
 /* The sysvals every graphics stage of the current draw sees. */
 static inline void
 mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals *sv)
@@ -443,12 +478,14 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
    /* Viewport transform (the vertex shader applies it): scale (w/2, h/2,
     * zmax - zmin), offset (x + w/2, y + h/2, zmin). */
    const VkViewport *vp = &dyn->vp.viewports[0];
+   float min_depth, max_depth;
+   mali_gfx_viewport_depth_range(cmd, &min_depth, &max_depth);
    sv->viewport[0].scale = 0.5f * vp->width;
    sv->viewport[1].scale = 0.5f * vp->height;
-   sv->viewport[2].scale = vp->maxDepth - vp->minDepth;
+   sv->viewport[2].scale = max_depth - min_depth;
    sv->viewport[0].offset = 0.5f * vp->width + vp->x;
    sv->viewport[1].offset = 0.5f * vp->height + vp->y;
-   sv->viewport[2].offset = vp->minDepth;
+   sv->viewport[2].offset = min_depth;
 
    sv->vs.first_vertex = d->first_vertex;
    sv->vs.base_instance = d->base_instance;
@@ -761,7 +798,9 @@ mali_gfx_pack_varying_descs(const struct mali_shader *vs, const struct mali_shad
          cfg.table = 61;
          cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
          cfg.offset = 1024 + offset;
-         cfg.buffer_index = 0;
+         /* v12 puts the hardware's varying buffer at index 1 (panvk
+          * emit_varying_descs). */
+         cfg.buffer_index = PAN_ARCH >= 12 ? 1 : 0;
          cfg.attribute_stride = vl->generic_size_B;
          cfg.packet_stride = vl->generic_size_B + 16;
       }
@@ -1105,6 +1144,39 @@ mali_gfx_scissor_box(const struct mali_cmd_buffer *cmd)
 
 #endif
 
+#if PAN_ARCH >= 12
+/*
+ * The packed Viewport (128 bits) of viewport 0, for the VIEWPORT_HIGH and
+ * VIEWPORT_LOW staging registers (panvk v12 prepare_vp): the rectangle as
+ * inclusive bounds, and the depth range the v11 LOW/HIGH_DEPTH_CLAMP
+ * registers held.
+ */
+static inline void
+mali_gfx_viewport(const struct mali_cmd_buffer *cmd, uint64_t words[2])
+{
+   const VkViewport *vp = &cmd->vk.dynamic_graphics_state.vp.viewports[0];
+   float min_depth, max_depth;
+   mali_gfx_viewport_depth_range(cmd, &min_depth, &max_depth);
+   int minx = (int)vp->x;
+   int maxx = (int)(vp->x + vp->width);
+   int miny = (int)MIN2(vp->y, vp->y + vp->height);
+   int maxy = (int)MAX2(vp->y, vp->y + vp->height);
+   maxx = maxx > minx ? maxx - 1 : maxx;
+   maxy = maxy > miny ? maxy - 1 : maxy;
+
+   struct mali_viewport_packed v;
+   pan_pack(&v, VIEWPORT, cfg) {
+      cfg.min_x = CLAMP(minx, 0, UINT16_MAX);
+      cfg.min_y = CLAMP(miny, 0, UINT16_MAX);
+      cfg.max_x = CLAMP(maxx, 0, UINT16_MAX);
+      cfg.max_y = CLAMP(maxy, 0, UINT16_MAX);
+      cfg.min_depth = MIN2(min_depth, max_depth);
+      cfg.max_depth = MAX2(min_depth, max_depth);
+   }
+   memcpy(words, &v, 2 * sizeof(uint64_t));
+}
+#endif
+
 static inline enum mali_index_type
 mali_gfx_index_type(uint32_t size)
 {
@@ -1152,6 +1224,21 @@ mali_gfx_dyn_bake_dirty(const struct vk_dynamic_graphics_state *dyn)
    return !BITSET_IS_EMPTY(d);
 }
 
+static inline bool
+mali_gfx_has_empty_vertex_shader(const struct mali_graphics_pipeline *pipeline)
+{
+   const struct mali_shader *vs = pipeline->vs;
+
+   /* In software geometry and tessellation pipelines, vs is the final
+    * raster shader. The producer work runs before this check. Skip its
+    * raster job if that final shader cannot emit a position or a side
+    * effect, even if it has code for other outputs. */
+   const bool software_raster = pipeline->geometry.vertex || pipeline->tess.control;
+   return (!vs->bin_size || software_raster) &&
+          !(vs->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_POS)) &&
+          !vs->info.writes_global;
+}
+
 /* Whether a draw reaches the rasterizer. A pipeline with rasterizer discard
  * (static, or set dynamically) makes a draw that nothing can observe on v9
  * and v11: the vertex shader writes no memory (vertexPipelineStoresAndAtomics
@@ -1195,6 +1282,10 @@ mali_gfx_collect_dynamic_dirty(struct mali_cmd_buffer *cmd)
        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS)) {
       d->dirty |= MALI_GFX_DIRTY_VIEWPORT | MALI_GFX_DIRTY_VS_FAU;
    }
+   if ((BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) ||
+        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE)) &&
+       mali_gfx_viewport_depth_is_narrow(&dyn->vp.viewports[0]))
+      d->dirty |= MALI_GFX_DIRTY_VIEWPORT | MALI_GFX_DIRTY_VS_FAU;
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
       d->dirty |= MALI_GFX_DIRTY_BLEND | MALI_GFX_DIRTY_FS_FAU;
    if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_RS_LINE_WIDTH))

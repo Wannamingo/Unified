@@ -257,8 +257,13 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
    } else {
       const struct mali_physical_device *pdev = mali_device_physical(cmd->dev);
       const struct pan_model *model = pdev->model;
-      rt_budget = model ? model->tilebuffer.color_size / 2 : 16384;
-      z_budget = model ? model->tilebuffer.z_size / 2 : 8192;
+      if (PAN_ARCH == 10) {
+         rt_budget = mali_physical_device_tilebuf_color_bytes(pdev) / 2;
+         z_budget = model ? model->tilebuffer.z_size / 2 : rt_budget / 2;
+      } else {
+         rt_budget = model ? model->tilebuffer.color_size / 2 : 16384;
+         z_budget = model ? model->tilebuffer.z_size / 2 : 8192;
+      }
    }
 
    uint32_t rt_bytes = 0;
@@ -273,7 +278,8 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
    if (tile < 16)
       tile *= 2;
    /* The effective tile size limit (pan_max_effective_tile_size): 32x32 on
-    * v10/v11, 16x16 on v7 and v9. */
+    * v10/v11, 16x16 on v7 and v9. v12 allows 64x64; it is held to 32x32,
+    * the size the tile-buffer layout here was written for. */
    tile = MIN2(tile, PAN_ARCH >= 10 ? 32 * 32 : 16 * 16);
    r->tile_size = tile;
    r->cbuf_alloc = ALIGN_POT(rt_bytes * tile, 1024);
@@ -353,15 +359,14 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
     * grows to them and a tile smaller than a superblock counts as one. */
    uint32_t tw, th;
    tile_dims(r->tile_size, &tw, &th);
-#if PAN_ARCH < 9
+#if PAN_ARCH < 10
    /* pan_force_clean_write_on: tiles smaller than an AFBC superblock share
     * superblocks, which only compress right when every tile of the target
     * is written back, clean or not; the frame shaders then run on every
-    * tile (fix_frame_mode). Only several or wide targets make the v7 tile
-    * that small. */
+    * tile (fix_frame_mode). Include the depth and stencil planes on v9. */
    if (tw < AFBC_BLOCK || th < AFBC_BLOCK) {
-      for (unsigned i = 0; i < desc->rt_count; i++) {
-         struct mali_fb_target *t = &r->desc.rt[i];
+      for (unsigned i = 0; i < n; i++) {
+         struct mali_fb_target *t = targets[i];
          if (target_is_afbc(t) && t->store)
             t->always_write = true;
       }
@@ -834,7 +839,7 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
          cfg.zs.base = base;
          cfg.zs.row_stride = row;
          cfg.zs.surface_stride = (uint32_t)surf;
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 11
          cfg.zs.surface_stride_hi = (uint32_t)(surf >> 32);
 #else
          assert(surf <= UINT32_MAX);
@@ -869,7 +874,7 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
          cfg.s.base = base;
          cfg.s.row_stride = row;
          cfg.s.surface_stride = (uint32_t)surf;
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 11
          cfg.s.surface_stride_hi = (uint32_t)(surf >> 32);
 #else
          assert(surf <= UINT32_MAX);
@@ -979,7 +984,7 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
       cfg.writeback_buffer.base = base;
       cfg.writeback_buffer.row_stride = row;
       cfg.writeback_buffer.surface_stride = (uint32_t)surf;
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 11
       cfg.writeback_buffer.surface_stride_hi = (uint32_t)(surf >> 32);
 #else
       assert(surf <= UINT32_MAX);

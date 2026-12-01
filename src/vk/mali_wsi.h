@@ -97,6 +97,11 @@ VkResult mali_wsi_gralloc_usage(struct mali_physical_device *pdev, VkFormat form
 VkResult mali_wsi_ahb_usage(struct mali_physical_device *pdev,
                             const VkPhysicalDeviceImageFormatInfo2 *info, uint64_t *usage);
 
+/* Import a private gralloc dma-buf at device scope. The caller retains
+ * the original fd. */
+VkResult mali_wsi_import_dmabuf(struct mali_device *dev, struct mali_image *image,
+                                int dmabuf_fd, VkDeviceSize size);
+
 /*
  * Give a swapchain image the memory of a gralloc buffer: a linear layout
  * with the buffer's row stride (in pixels, as the loader passes it), the
@@ -104,8 +109,7 @@ VkResult mali_wsi_ahb_usage(struct mali_physical_device *pdev,
  * its fd) and bound. The image owns the import from then on.
  */
 VkResult mali_wsi_image_bind_buffer(struct mali_device *dev, struct mali_image *image,
-                                    int dmabuf_fd, uint32_t stride_px,
-                                    const VkAllocationCallbacks *alloc);
+                                    int dmabuf_fd, uint32_t stride_px);
 
 /*
  * The same for a gralloc handle's fds, when it is not known which of them
@@ -115,8 +119,7 @@ VkResult mali_wsi_image_bind_buffer(struct mali_device *dev, struct mali_image *
  * at most 8 are looked at.
  */
 VkResult mali_wsi_image_bind_gralloc_fds(struct mali_device *dev, struct mali_image *image,
-                                         const int *fds, unsigned nfds, uint32_t stride_px,
-                                         const VkAllocationCallbacks *alloc);
+                                         const int *fds, unsigned nfds, uint32_t stride_px);
 
 /*
  * A swapchain image bound to the buffer of a native_handle_t (the fields
@@ -132,8 +135,7 @@ VkResult mali_wsi_image_bind_gralloc_fds(struct mali_device *dev, struct mali_im
  * handle the buffer is refused. Otherwise as mali_wsi_image_bind_gralloc_fds.
  */
 VkResult mali_wsi_image_bind_native_handle(struct mali_device *dev, struct mali_image *image,
-                                           const int *handle, int stride_px,
-                                           const VkAllocationCallbacks *alloc);
+                                           const int *handle, int stride_px);
 
 /*
  * vkAcquireImageANDROID: the display's release fence (a sync file, or -1
@@ -158,8 +160,7 @@ VkResult mali_wsi_release(struct mali_queue *queue, uint32_t count,
 /* A swapchain image created or bound with a VkNativeBufferANDROID
  * (mali_android.c): mali_wsi_image_bind_buffer on the buffer's dma-buf. */
 VkResult mali_android_bind_native_buffer(struct mali_device *dev, struct mali_image *image,
-                                         const VkNativeBufferANDROID *nb,
-                                         const VkAllocationCallbacks *alloc);
+                                         const VkNativeBufferANDROID *nb);
 /* A BLOB AHardwareBuffer's dma-buf, duplicated into *fd (mali_android.c):
  * its memory is imported as a dma-buf's. */
 VkResult mali_android_import_ahb(struct mali_device *dev, const struct AHardwareBuffer *ahb,

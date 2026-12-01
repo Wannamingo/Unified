@@ -73,6 +73,7 @@
 #include <string.h>
 
 #include "util/log.h"
+#include "util/u_debug.h"
 #include "vk_alloc.h"
 #include "vk_command_pool.h"
 #include "vk_log.h"
@@ -248,82 +249,83 @@ oom:
 
 #if PAN_ARCH < 9
 /* ---------------------------------------------------------------------- */
-/* The varying arena of indirect draws (mali_jm.h)                         */
+/* The varying arena of GPU-patched draws (mali_jm.h)                      */
 
-struct mali_cmd_slab *
-mali_v7_idraw_arena(struct mali_cmd_buffer *cmd)
+bool
+mali_v7_idraw_arena_init(struct mali_cmd_buffer *cmd)
 {
-   if (cmd->jm.idraw_arena)
-      return cmd->jm.idraw_arena;
-   struct mali_device *dev = cmd->dev;
-   struct mali_jm_device *jd = dev->jm;
-   struct mali_cmd_slab *s = NULL;
+   if (cmd->jm.idraw_arena.size)
+      return true;
 
-   simple_mtx_lock(&dev->slab_lock);
-   if (!list_is_empty(&jd->idraw_arenas)) {
-      s = list_first_entry(&jd->idraw_arenas, struct mali_cmd_slab, link);
-      list_del(&s->link);
-      jd->idraw_arena_count--;
+   const struct mali_ptr header = mali_cmd_alloc(cmd, sizeof(struct mali_jm_idraw_arena_hdr), 8);
+   if (!header.cpu)
+      return false;
+
+   const struct mali_physical_device *pdev = mali_device_physical(cmd->dev);
+   /* The GPU cursor is 32-bit. Reserve at most one device allocation, and
+    * let kbase back only the pages that the vertex jobs actually touch. */
+   const uint64_t limit = MIN2(pdev->vk.properties.maxMemoryAllocationSize, UINT32_MAX);
+   const uint64_t size = limit & ~((uint64_t)KB_PAGE_SIZE - 1);
+   const uint64_t chunk = 256 * 1024;
+   const uint64_t min_reserve = MIN2(size, 16ull << 20);
+   struct mali_kbase_alloc_info ai = {
+      .size = size,
+      .commit_size = MIN2(size, chunk),
+      .extension_pages = chunk / KB_PAGE_SIZE,
+      .flags = MALI_KBASE_FLAGS_DEVICE_TRANSIENT | KB_MEM_GROW_ON_GPF,
+      .mem_class = MALI_KBASE_MEM_CLASS_DEVICE_TRANSIENT,
+   };
+   enum mali_kbase_result result;
+   while ((result = mali_kbase_alloc(cmd->dev->kbase, &ai, &cmd->jm.idraw_arena)) !=
+          MALI_KBASE_SUCCESS && ai.size > min_reserve &&
+          (result == MALI_KBASE_ERROR_OUT_OF_DEVICE_MEMORY || result == MALI_KBASE_ERROR_MAP_FAILED)) {
+      /* Several recorded command buffers can compete for contiguous VA. */
+      ai.size = MAX2(min_reserve, (ai.size / 2) & ~((uint64_t)KB_PAGE_SIZE - 1));
    }
-   simple_mtx_unlock(&dev->slab_lock);
-   if (!s)
-      s = slab_new(dev, MALI_V7_IDRAW_ARENA_SIZE, false);
-   if (!s) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return NULL;
+   if (result != MALI_KBASE_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result == MALI_KBASE_ERROR_OUT_OF_HOST_MEMORY ?
+                                VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return false;
    }
-   memset(s->bo.cpu, 0, sizeof(struct mali_jm_idraw_arena_hdr));
-   mali_jm_cmd_note_reset(cmd, s->bo.cpu, NULL, sizeof(struct mali_jm_idraw_arena_hdr));
-   cmd->jm.idraw_arena = s;
-   return s;
+   cmd->jm.idraw_header = header;
+   memset(header.cpu, 0, sizeof(struct mali_jm_idraw_arena_hdr));
+   mali_jm_cmd_note_reset(cmd, header.cpu, NULL, sizeof(struct mali_jm_idraw_arena_hdr));
+   return !vk_command_buffer_has_error(&cmd->vk);
 }
 
 void
 mali_v7_idraw_arena_release(struct mali_cmd_buffer *cmd)
 {
-   struct mali_cmd_slab *s = cmd->jm.idraw_arena;
-   if (!s)
+   struct mali_kbase_bo *arena = &cmd->jm.idraw_arena;
+   if (!arena->size)
       return;
-   cmd->jm.idraw_arena = NULL;
    struct mali_device *dev = cmd->dev;
    struct mali_jm_device *jd = dev->jm;
 
    /* The command buffer is not pending (a reset or a destruction): the
     * count is its last run's. */
    struct mali_jm_idraw_arena_hdr h;
-   memcpy(&h, s->bo.cpu, sizeof(h));
-   bool keep = false, say = false;
-   if (jd) {
+   memcpy(&h, cmd->jm.idraw_header.cpu, sizeof(h));
+   bool say = false;
+   if (jd && h.dropped) {
       simple_mtx_lock(&dev->slab_lock);
-      if (h.dropped && !jd->idraw_dropped_said)
+      if (!jd->idraw_dropped_said)
          say = jd->idraw_dropped_said = true;
-      if (jd->idraw_arena_count < MALI_V7_IDRAW_ARENAS_KEPT) {
-         list_add(&s->link, &jd->idraw_arenas);
-         jd->idraw_arena_count++;
-         keep = true;
-      }
       simple_mtx_unlock(&dev->slab_lock);
    }
    if (say)
-      mesa_logw("Unified: %u indirect draws were skipped: their varyings did not fit the "
-                "command buffer's %u MiB of varying memory for indirect draws",
-                h.dropped, MALI_V7_IDRAW_ARENA_SIZE >> 20);
-   if (!keep) {
-      mali_kbase_free(dev->kbase, &s->bo);
-      free(s);
+      mesa_logw("Unified: %u GPU-patched draws were skipped: varyings exceed the draw "
+                "or %llu MiB arena limit", h.dropped, (unsigned long long)(arena->size >> 20));
+   if (h.used && debug_get_bool_option("UNIFIED_INDEX_ARENA_STATS", false)) {
+      uint64_t pages;
+      if (mali_kbase_mem_query(dev->kbase, arena->gpu_va, KB_MEM_QUERY_COMMIT_SIZE, &pages) ==
+          MALI_KBASE_SUCCESS)
+         mesa_logi("Unified: index arena bytes used=%u committed=%llu reserved=%llu dropped=%u",
+                   h.used, (unsigned long long)(pages * KB_PAGE_SIZE),
+                   (unsigned long long)arena->size, h.dropped);
    }
-}
-
-void
-mali_v7_idraw_arenas_finish(struct mali_device *dev)
-{
-   struct mali_jm_device *jd = dev->jm;
-   list_for_each_entry_safe(struct mali_cmd_slab, s, &jd->idraw_arenas, link) {
-      list_del(&s->link);
-      mali_kbase_free(dev->kbase, &s->bo);
-      free(s);
-   }
-   jd->idraw_arena_count = 0;
+   mali_kbase_free(dev->kbase, arena);
+   cmd->jm.idraw_header = (struct mali_ptr){0};
 }
 #endif
 
@@ -1396,7 +1398,6 @@ cmd_clear(struct mali_cmd_buffer *cmd)
    cmd->jm.pend_tiler_ns = 0;
    cmd->jm.tiler_defer = false;
    cmd->jm.copy_tsd = 0;
-   util_dynarray_clear(&cmd->jm.buf_writes);
 #endif
    cmd->jm.req = cmd->jm.end_req = 0;
    cmd->jm.resubmit = false;
@@ -1448,7 +1449,6 @@ cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    util_dynarray_init(&cmd->jm.reset_data, NULL);
    util_dynarray_init(&cmd->jm.oq_done, NULL);
 #if PAN_ARCH < 9
-   util_dynarray_init(&cmd->jm.buf_writes, NULL);
 #endif
    list_inithead(&cmd->slabs);
    mali_jm_draw_tmpl_init(&cmd->jm.draw);
@@ -1483,7 +1483,6 @@ cmd_destroy(struct vk_command_buffer *vk_cmd)
    util_dynarray_fini(&cmd->jm.reset_data);
    util_dynarray_fini(&cmd->jm.oq_done);
 #if PAN_ARCH < 9
-   util_dynarray_fini(&cmd->jm.buf_writes);
 #endif
    mali_push_shadows_fini(&cmd->push_shadow, &cmd->vk.pool->alloc);
    vk_command_buffer_finish(&cmd->vk);

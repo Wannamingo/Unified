@@ -43,6 +43,7 @@
 
 #include <stdlib.h>
 
+#include "mali_nir_mirror_offset.h"
 #include "nir_builder.h"
 #include "util/hash_table.h"
 
@@ -59,6 +60,7 @@ struct lower_desc_ctx {
    const struct mali_descriptor_set_layout *set_layouts[MALI_MAX_SETS];
    struct hash_table_u64 *ht;
    bool add_bounds_checks;
+   bool mirror_offset_phase;
    nir_address_format ssbo_addr_format;
    uint32_t used_set_mask;
    bool needs_set_addrs;
@@ -456,6 +458,25 @@ load_img_samples(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *de
 static nir_def *get_img_index(nir_builder *b, nir_deref_instr *deref,
                               struct lower_desc_ctx *ctx);
 
+static void
+lower_mirror_offset_phase(nir_builder *b, struct lower_desc_ctx *ctx,
+                          nir_tex_instr *tex, nir_deref_instr *sampler)
+{
+   const int texture_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (texture_idx < 0 || !mali_has_mirrored_offset(tex))
+      return;
+
+   nir_deref_instr *texture = nir_src_as_deref(tex->src[texture_idx].src);
+   nir_def *sampler_words =
+      load_resource_deref_desc(b, ctx, sampler, MALI_SUBDESC_SAMPLER, 0, 3, 32);
+   nir_def *levels = load_tex_levels(b, ctx, texture);
+   nir_def *lod = mali_mirrored_offset_explicit_lod(tex);
+   nir_def *texture_limits = lod ?
+      load_resource_deref_desc(b, ctx, texture, MALI_SUBDESC_TEXTURE, 12, 1, 32) : NULL;
+   nir_def *size = load_tex_size(b, ctx, texture, tex->sampler_dim, tex->is_array);
+   mali_lower_mirrored_offset(b, tex, sampler_words, levels, size, lod, texture_limits);
+}
+
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
 {
@@ -519,6 +540,14 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
    int sampler_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    if (sampler_src_idx >= 0) {
       nir_deref_instr *deref = nir_src_as_deref(tex->src[sampler_src_idx].src);
+      if (ctx->mirror_offset_phase)
+         lower_mirror_offset_phase(b, ctx, tex, deref);
+      if (tex->op == nir_texop_lod) {
+         /* Bifrost LOD queries use the mipmap mode from sampler word 0. */
+         nir_def *word = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_SAMPLER, 0, 1, 32);
+         nir_def *mode = nir_u2f32(b, nir_ushr_imm(b, word, 30));
+         nir_tex_instr_add_src(tex, nir_tex_src_backend1, mode);
+      }
       nir_tex_instr_remove_src(tex, sampler_src_idx);
 
       uint32_t set, binding, index_imm, max_idx;
@@ -912,7 +941,7 @@ mali_nir_lower_descriptors_v7(nir_shader *nir, const struct vk_pipeline_robustne
                               nir_address_format ssbo_addr_format,
                               const struct vk_pipeline_layout *layout,
                               struct mali_shader_desc_info *desc_info,
-                              struct mali_v7_shader_desc *v7)
+                              struct mali_v7_shader_desc *v7, bool mirror_offset_phase)
 {
    bool ok = true;
    struct lower_desc_ctx ctx = {
@@ -921,6 +950,7 @@ mali_nir_lower_descriptors_v7(nir_shader *nir, const struct vk_pipeline_robustne
          rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
          rs->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
+      .mirror_offset_phase = mirror_offset_phase,
       .ssbo_addr_format = ssbo_addr_format,
    };
    bool progress = false;

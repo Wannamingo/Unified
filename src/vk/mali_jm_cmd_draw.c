@@ -186,6 +186,17 @@ prim_point_size_array_mask(void)
 /* ---------------------------------------------------------------------- */
 /* Draw state into the template                                            */
 
+static void
+fill_draw_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals *sv)
+{
+   mali_gfx_fill_sysvals(cmd, sv);
+   if (cmd->jm.draw.line_viewport_bias) {
+      /* Break pixel-centre ties in one-sample rectangular lines. */
+      sv->viewport[0].offset -= 0x1p-8f;
+      sv->viewport[1].offset -= 0x1p-8f;
+   }
+}
+
 /*
  * The draw's state (mali_cmd_state.h, "A draw's state"): the shared
  * builders for every dirty group, each result stored into the template
@@ -210,6 +221,18 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    if (!mali_gfx_update_dirty(cmd, di, &dbk))
       return false;
 
+   const bool lines = dbk ? u_reduced_prim(dbk->prim) == MESA_PRIM_LINES : bd->lines;
+   const struct vk_dynamic_graphics_state *state = dbk ? dyn : &p->state;
+   const uint32_t product = cmd->dev->kbase->props.product_id & 0xf00f;
+   const bool line_viewport_bias = (product == 0x9001 || product == 0x9003) &&
+      lines && state->ms.rasterization_samples == VK_SAMPLE_COUNT_1_BIT &&
+      (state->rs.line.mode == VK_LINE_RASTERIZATION_MODE_DEFAULT ||
+       state->rs.line.mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR);
+   if (t->line_viewport_bias != line_viewport_bias) {
+      t->line_viewport_bias = line_viewport_bias;
+      d->dirty |= MALI_GFX_DIRTY_VS_FAU;
+   }
+
    if (d->dirty & MALI_GFX_DIRTY_BLEND) {
       if (!mali_gfx_build_blend(cmd, &v))
          return false;
@@ -218,7 +241,7 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 
    struct mali_graphics_sysvals sv;
    if (d->dirty & (MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU))
-      mali_gfx_fill_sysvals(cmd, &sv);
+      fill_draw_sysvals(cmd, &sv);
 
    if (d->dirty & MALI_GFX_DIRTY_VS_FAU) {
       if (!mali_gfx_build_vs_fau(cmd, &sv, &v))
@@ -249,7 +272,6 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       tset64(w, TW_ZSD, v);
    }
    if (d->dirty & MALI_GFX_DIRTY_PIPELINE) {
-      bool lines;
       uint64_t spd_var;
       if (unlikely(dbk)) {
          tset64(pos_env, ENV_SHADER, dbk->vs_pos_spd);
@@ -258,7 +280,6 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
          t->prim0 = dbk->tiler_flags;
          w[TW_DCD0] = mali_gfx_dcd0(d, dbk);
          w[TW_DCD1] = dbk->dcd1;
-         lines = u_reduced_prim(dbk->prim) == MESA_PRIM_LINES;
       } else {
          tset64(pos_env, ENV_SHADER, bd->spd[0]);
          tset64(fs_env, ENV_SHADER, bd->spd[2]);
@@ -266,7 +287,6 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
          t->prim0 = bd->tiler_flags;
          w[TW_DCD0] = mali_gfx_dcd0(d, NULL);
          w[TW_DCD1] = bd->dcd1;
-         lines = bd->lines;
       }
       t->secondary = t->prim0 & prim_secondary_bit();
       /* The vertex packet: the varyings after a 16-byte position, or
@@ -291,15 +311,16 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       tset64(w, TW_OCCLUSION, d->oq_addr);
    }
    if (d->dirty & MALI_GFX_DIRTY_VIEWPORT) {
-      const VkViewport *vp = &dyn->vp.viewports[0];
       int bx0, by0, bx1, by1;
       mali_gfx_scissor_rect(cmd, &bx0, &by0, &bx1, &by1);
       tset64(w, TW_SCISSOR, mali_gfx_pack_scissor(bx0, by0, bx1, by1));
 #if MALI_PRELOAD_ZS_EARLY
       mali_cover_add(&r->cover, bx0, by0, bx1, by1);
 #endif
-      w[TW_MIN_Z] = fui(MIN2(vp->minDepth, vp->maxDepth));
-      w[TW_MAX_Z] = fui(MAX2(vp->minDepth, vp->maxDepth));
+      float min_depth, max_depth;
+      mali_gfx_viewport_depth_range(cmd, &min_depth, &max_depth);
+      w[TW_MIN_Z] = fui(MIN2(min_depth, max_depth));
+      w[TW_MAX_Z] = fui(MAX2(min_depth, max_depth));
    }
    if (d->dirty & MALI_GFX_DIRTY_PASS) {
       /* Each selected view has its own layer's tiler context. Ordinary
@@ -396,8 +417,19 @@ draw_one_view(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    }
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
-   if (mali_gfx_discards(cmd))
+   if (mali_gfx_discards(cmd) || mali_gfx_has_empty_vertex_shader(d->pipeline))
       return;
+
+   uint32_t count = di->count;
+   if (di->indexed) {
+      /* The JM vertex job has no index bounds register. Robust buffer
+       * access permits undefined out-of-range values, but the job must
+       * not read outside the bound index buffer. */
+      const uint64_t limit = d->ib.index_size ? d->ib.size / d->ib.index_size : 0;
+      if (di->first_index >= limit)
+         return;
+      count = MIN2(count, limit - di->first_index);
+   }
 
    if (!prepare_draw(cmd, di)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -406,6 +438,11 @@ draw_one_view(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
 
    /* The draw's own words. */
    struct mali_jm_draw_tmpl *t = &cmd->jm.draw;
+   if (unlikely(cmd->dev->jm->heap.report_waits && count > UINT16_MAX)) {
+      mesa_logi("Unified: large JM draw indexed=%d count=%u instances=%u packet_stride=%u "
+                "heap_estimate_before=%llu", di->indexed, count, di->instance_count,
+                t->packet_stride, (unsigned long long)cmd->jm.cur.est_heap_bytes);
+   }
    uint32_t *w = t->w;
    uint64_t indices = 0;
    uint32_t index_type = MALI_INDEX_TYPE_NONE;
@@ -415,7 +452,7 @@ draw_one_view(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    }
    w[TW_PRIM] = t->prim0 | index_type << 8;   /* Index type, bits 8-10 */
    w[TW_PRIM + 1] = (uint32_t)di->vertex_offset;
-   w[TW_PRIM + 3] = di->count;
+   w[TW_PRIM + 3] = count;
    w[TW_INSTANCES] = di->instance_count;
    tset64(w, TW_INDICES, indices);
 
@@ -425,12 +462,12 @@ draw_one_view(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    /* Heap use: every vertex's packet (with an index count, an upper
     * bound) and about as much again for polygon-list entries. A guess
     * for closing batches early enough, tuned on the device. */
-   mali_jm_cmd_heap_use(cmd, (uint64_t)di->count * di->instance_count *
+   mali_jm_cmd_heap_use(cmd, (uint64_t)count * di->instance_count *
                                 (t->packet_stride + 16));
    cmd->jm.cur.draws++;
    r->draws++;
 #if MALI_PRELOAD_ZS_EARLY
-   r->verts += (uint64_t)di->count * di->instance_count;
+   r->verts += (uint64_t)count * di->instance_count;
 #endif
    cmd->draws++;
 }
@@ -538,6 +575,7 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
       .indexed = call->indexed,
       .index_shift = call->indexed ? util_logbase2(d->ib.index_size) : 0,
       .indices = call->indexed ? d->ib.addr : 0,
+      .index_limit = call->indexed ? d->ib.size / d->ib.index_size : 0,
       .job = job.gpu,
    };
 
@@ -547,7 +585,7 @@ draw_indirect(struct mali_cmd_buffer *cmd, const struct idraw_call *call, uint32
    if (bd->vs_first_vertex || bd->vs_base_instance) {
       struct mali_graphics_sysvals sv;
       uint64_t v;
-      mali_gfx_fill_sysvals(cmd, &sv);
+      fill_draw_sysvals(cmd, &sv);
       if (!mali_gfx_build_vs_fau(cmd, &sv, &v))
          goto oom;
       env_set_fau(pos_env, v);
@@ -649,7 +687,7 @@ draw_indirect_call(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
    /* No index buffer: valid only if every draw is empty. */
    if (call->indexed && !d->ib.size)
       return;
-   if (mali_gfx_discards(cmd))
+   if (mali_gfx_discards(cmd) || mali_gfx_has_empty_vertex_shader(d->pipeline))
       return;
    for (uint32_t i = 0; i < call->draws && !vk_command_buffer_has_error(&cmd->vk); i++) {
       uint32_t mask = cmd->gfx.render.desc.view_mask;

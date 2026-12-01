@@ -9,6 +9,7 @@
 struct mali_device;
 struct mali_device_memory;
 struct mali_image;
+struct mali_physical_device;
 struct AHardwareBuffer;
 struct native_handle;
 struct mali_android_buffer {
@@ -20,6 +21,7 @@ struct mali_android_buffer {
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 int mali_android_find_dmabuf_fd(const struct native_handle *handle, uint64_t minimum_size);
 bool mali_android_buffer_available(void);
+bool mali_android_ahb_images_available(void);
 bool mali_android_buffer_acquire(struct AHardwareBuffer *buffer);
 VkResult mali_android_external_image_info(struct mali_device *dev,
    const VkImageCreateInfo *in, VkImageCreateInfo *out,
@@ -30,13 +32,14 @@ VkFormat mali_android_vk_format(uint32_t format);
 uint32_t mali_android_hal_format(VkFormat format);
 #else
 static inline bool mali_android_buffer_available(void) { return false; }
+static inline bool mali_android_ahb_images_available(void) { return false; }
 static inline uint32_t mali_android_hal_format(VkFormat format) { (void)format; return 0; }
 #endif
-VkResult mali_android_buffer_info(const struct native_handle *handle,
+VkResult mali_android_buffer_info(const struct mali_physical_device *pdev,
+                                  const struct native_handle *handle,
                                   struct mali_android_buffer *out);
-VkResult mali_android_ahb_info(const struct AHardwareBuffer *buffer,
-                               struct mali_android_buffer *out);
-VkResult mali_android_image_layout(struct mali_image *image,
+VkResult mali_android_image_layout(const struct mali_physical_device *pdev,
+                                   struct mali_image *image,
                                    const struct mali_android_buffer *info);
 VkResult mali_android_allocate_memory(struct mali_device *dev,
                                       const VkMemoryAllocateInfo *info,

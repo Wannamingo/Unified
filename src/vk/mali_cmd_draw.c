@@ -16,14 +16,16 @@
  * for command-stream encoding; the per-pipeline words are the ones our
  * pipeline compile baked in (mali_pipeline_state.c). Differences:
  *
- *  - RUN_IDVS sets bit 55, which v11.xml does not define, as every blob
- *    RUN_IDVS does (read as "Tiler Flags2 Enable", the RUN_FULLSCREEN
+ *  - RUN_IDVS sets bit 55 on v11, which v11.xml does not define, as every
+ *    blob RUN_IDVS does (read as "Tiler Flags2 Enable", the RUN_FULLSCREEN
  *    field at the same bit). TILER_FLAGS2 is written as 0 before every
- *    draw either way.
+ *    draw either way. v10 has no TILER_FLAGS2 register (genxml v10.xml:
+ *    the IDVS staging registers end below it, and RUN_FULLSCREEN has no
+ *    such field), so neither the bit nor the register is written there.
  *  - The FAU blocks carry our sysval layout (mali_shader.h), built only
  *    when their inputs changed.
  *
- * Register use on the vertex/tiler subqueue is the v11 IDVS staging set;
+ * Register use on the vertex/tiler subqueue is the IDVS staging set;
  * state registers persist between draws and are rewritten from dirty
  * bits (MALI_GFX_DIRTY_*). What a draw emits before its RUN_IDVS is in
  * mali_cmd_draw.h, shared with the indirect draws
@@ -40,15 +42,17 @@
 #include "mali_queue.h"
 #include "poly/tessellator.h"
 
-#if PAN_ARCH != 11
-#error "mali_cmd_draw.c is written for arch v11"
+#if PAN_ARCH < 10
+#error "mali_cmd_draw.c is written for command-stream architectures"
 #endif
 
 #include "mali_cmd_draw.h"
 
+#if PAN_ARCH == 11
 /* Bit 55 of RUN_IDVS; the on-device smoke test clears it once to check
  * what it does. */
 bool mali_idvs_bit55 = true;
+#endif
 
 static void
 launch_raster(struct mali_cmd_buffer *cmd, struct cs_builder *b,
@@ -87,6 +91,8 @@ draw_raster(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
    if (mali_gfx_discards(cmd))
+      return;
+   if (mali_gfx_has_empty_vertex_shader(d->pipeline))
       return;
 
    struct idvs_batch e;
@@ -138,14 +144,14 @@ draw_raster(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
          cs_load_to(b, cs_reg_tuple(b, IDVS(INDEX_COUNT), 2), addr, 3, 0);
          active = mali_cs_scratch_reg32(b, 2);
          cs_umin32(b, active, count, cs_reg32(b, IDVS(INSTANCE_COUNT)));
-         d->regs_valid &= ~BITFIELD64_BIT(IDVS(INSTANCE_COUNT));
+         BITSET_CLEAR(d->regs_valid, IDVS(INSTANCE_COUNT));
       } else {
          cs_load32_to(b, count, addr, 0);
       }
       cs_if(b, MALI_CS_CONDITION_GREATER, active) {
          launch_raster(cmd, b, &e, ovr.opaque[0]);
       }
-      d->regs_valid &= ~BITFIELD64_BIT(IDVS(INDEX_COUNT));
+      BITSET_CLEAR(d->regs_valid, IDVS(INDEX_COUNT));
    } else {
       launch_raster(cmd, b, &e, ovr.opaque[0]);
    }
@@ -155,6 +161,7 @@ draw_raster(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       mali_measure_end(cmd, mh);
 }
 
+#if PAN_ARCH == 11
 /* Internal shader-output handoff. Do not use ALL_COMMANDS here: the
  * fragment pass may still be open, and waiting for it would form a cycle. */
 static void
@@ -600,6 +607,16 @@ mali_v11_tess_draw_indirect(struct mali_cmd_buffer *cmd, bool indexed, uint64_t 
    }
 }
 
+#else
+static void
+draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, const void *indirect)
+{
+   assert(indirect == NULL);
+   (void)indirect;
+   draw_raster(cmd, di);
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
                        uint32_t firstVertex, uint32_t firstInstance)
@@ -659,7 +676,9 @@ MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, uint64_t dcd, con
       cfg.scissor_maximum_y = maxy;
    }
    cs_move64_to(b, cs_reg64(b, IDVS(SCISSOR_BOX)), sc.opaque[0] | (uint64_t)sc.opaque[1] << 32);
+#if PAN_ARCH >= 11
    cs_move32_to(b, cs_reg32(b, IDVS(TILER_FLAGS2)), 0);
+#endif
 
    struct cs_index dcd_reg = mali_cs_scratch_reg64(b, 0);
    cs_move64_to(b, dcd_reg, dcd);
@@ -696,7 +715,7 @@ MALI_PER_ARCH(cmd_run_fullscreen)(struct mali_cmd_buffer *cmd, uint64_t dcd, con
                           MALI_GFX_DIRTY_PASS;
    /* The scissor, tiler flags and tiler context registers changed behind
     * the draws' record of them. */
-   cmd->gfx.draw.regs_valid = 0;
+   BITSET_ZERO(cmd->gfx.draw.regs_valid);
 }
 
 /* A primitive barrier over the whole framebuffer: later fragments of the
@@ -722,8 +741,10 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
       cfg.flags_0.occlusion_query = MALI_OCCLUSION_MODE_DISABLED;
       cfg.flags_2.read_mask = 0;
       cfg.flags_2.write_mask = 0;
+#if PAN_ARCH >= 11
       cfg.flags_2.no_shader_depth_read = true;
       cfg.flags_2.no_shader_stencil_read = true;
+#endif
       cfg.depth_stencil = zsd.gpu;
    }
    const VkRect2D all = {{0, 0}, {r->desc.width, r->desc.height}};

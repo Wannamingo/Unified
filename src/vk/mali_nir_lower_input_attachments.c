@@ -363,8 +363,11 @@ mali_nir_lower_input_attachment_loads(nir_shader *nir, unsigned arch,
    if (input_attachment_read)
       *input_attachment_read = ctx.input_attachment_read;
 
-   /* The image path of the loads above, and anything else. */
-   const struct nir_input_attachment_options opts = {0};
+   /* On v7 the driver replays each view with a ViewIndex sysval. Use it
+    * when the input attachment is read from an image instead of the tile. */
+   const struct nir_input_attachment_options opts = {
+      .use_view_id_for_layer = arch == 7,
+   };
    NIR_PASS(progress, nir, nir_lower_input_attachments, &opts);
 
    return progress;

@@ -28,10 +28,12 @@
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "util/u_math.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
 #include "model/pan_model.h"
+#include "compiler/bifrost/bi_quirks.h"
 #include "vk_alloc.h"
 #include "vk_limits.h"
 #include "vk_util.h"
@@ -80,12 +82,22 @@
 #define MALI_V7_DRIVER_INFO \
    "v1.r44p1-Unified." MALI_VERSION_STRING MALI_DRIVER_FLAVOR MALI_SHADER_CACHE_ID_V7_SHORT
 
+#define MALI_V10_DRIVER_INFO \
+   "v1.r44p1-Unified." MALI_VERSION_STRING MALI_DRIVER_FLAVOR MALI_SHADER_CACHE_ID_V10_SHORT
+
+#define MALI_V12_DRIVER_INFO \
+   "v1.r44p1-Unified." MALI_VERSION_STRING MALI_DRIVER_FLAVOR MALI_SHADER_CACHE_ID_V12_SHORT
+
 static inline const char *
 driver_info_for_arch(uint32_t arch)
 {
-   return arch == 7 ? MALI_V7_DRIVER_INFO
-          : arch == 9 ? MALI_V9_DRIVER_INFO
-                      : MALI_DRIVER_INFO;
+   switch (arch) {
+   case 7: return MALI_V7_DRIVER_INFO;
+   case 9: return MALI_V9_DRIVER_INFO;
+   case 10: return MALI_V10_DRIVER_INFO;
+   case 12: return MALI_V12_DRIVER_INFO;
+   default: return MALI_DRIVER_INFO;
+   }
 }
 
 static inline uint32_t
@@ -96,10 +108,6 @@ driver_version_for_arch(uint32_t arch)
                       : MALI_DRIVER_VERSION;
 }
 
-/* Arch the driver was built for (meson.build pan_arch). */
-#ifndef MALI_PAN_ARCH
-#error "MALI_PAN_ARCH must be defined"
-#endif
 
 /* VkFence and binary VkSemaphore, then the timeline semaphore type built on
  * them (mali_sync.c, built once per arch; MALI_PER_ARCH(sync_types)() also
@@ -176,12 +184,19 @@ v9_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
  * Mesa's model table names arch minor 2 "G52" and 4 "G52 r1"; the two differ
  * in tile buffer size (tilebuf_budget). The Mali-G76 measures as product id
  * 0x7211, matching Mesa's PAN_PROD_ID(7, 2, 1), and is accepted at any
- * revision. The other arch 7 parts (G51, G31) are not supported, and
- * physical_device_create skips them.
+ * revision. The G51 and G31 use product majors 0 and 3.
  */
 static bool
 v7_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 {
+   if ((p->product_id & 0xf00f) == 0x7000) {
+      snprintf(buf, size, "Mali-G51");
+      return true;
+   }
+   if ((p->product_id & 0xf00f) == 0x7003) {
+      snprintf(buf, size, "Mali-G31");
+      return true;
+   }
    if ((p->product_id & 0xf00f) == 0x7002) {
       snprintf(buf, size, "Mali-G52");
       return true;
@@ -193,6 +208,53 @@ v7_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
    return false;
 }
 
+/*
+ * Arch 10 (command-stream Valhall). The product major in product_id picks
+ * the part, as kbase's product table has them: 0xa007 is the Mali-G610
+ * (the RK3588's; Mesa's model table has it as PAN_PROD_ID(10, 8, 7)) and
+ * 0xa002 the Mali-G710. Named like the G615 below, with the core count.
+ * The other arch 10 parts (G510, G310) are not supported.
+ */
+static bool
+v10_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
+{
+   const char *model;
+   switch (p->product_id & 0xf00f) {
+   case 0xa003:
+      model = "G510";
+      break;
+   case 0xa004:
+      model = "G310";
+      break;
+   case 0xa007:
+      model = "G610";
+      break;
+   case 0xa002:
+      model = "G710";
+      break;
+   default:
+      return false;
+   }
+   snprintf(buf, size, "Mali-%s MC%u", model, p->core_count);
+   return true;
+}
+
+static bool
+v12_device_name(const struct mali_kbase_gpu_props *props, char *buf, size_t size)
+{
+   const struct pan_model *model =
+      pan_get_model(props->gpu_id, props->core_features & 0xff, props->core_count,
+                    props->gpu_features);
+   if (!model)
+      return false;
+
+   const char *name = model->name;
+   if (!strcmp(name, "Mali-G720") && props->core_count < 6)
+      name = "Mali-G620";
+   snprintf(buf, size, "%s MC%u", name, props->core_count);
+   return true;
+}
+
 bool
 mali_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 {
@@ -202,7 +264,11 @@ mali_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
       v9_device_name(p, buf, size);
       return true;
    }
-   if (p->arch_major != MALI_PAN_ARCH)
+   if (p->arch_major == 10)
+      return v10_device_name(p, buf, size);
+   if (p->arch_major == 12)
+      return v12_device_name(p, buf, size);
+   if (p->arch_major != 11)
       return false;
 
    /*
@@ -502,19 +568,19 @@ static const struct vk_device_extension_table mali_device_extensions = {
 static bool
 storage8_for_arch(uint32_t arch)      /* VK_KHR_8bit_storage */
 {
-   return arch == 7 || arch == 9 || arch == 11;
+   return mali_arch_is_jm(arch) || mali_arch_is_csf(arch);
 }
 
 static bool
 storage16_for_arch(uint32_t arch)     /* VK_KHR_16bit_storage */
 {
-   return arch == 7 || arch == 9 || arch == 11;
+   return mali_arch_is_jm(arch) || mali_arch_is_csf(arch);
 }
 
 static bool
 int8_for_arch(uint32_t arch)          /* shaderInt8 of VK_KHR_shader_float16_int8 */
 {
-   return arch == 7 || arch == 9 || arch == 11;
+   return mali_arch_is_jm(arch) || mali_arch_is_csf(arch);
 }
 
 static bool
@@ -534,6 +600,15 @@ subgroup_extended_types_for_arch(uint32_t arch)
    return arch == 9 || arch == 11 || (arch == 7 && UNIFIED_VALIDATION_LAB);
 }
 
+static bool
+subgroup_rotate_for_arch(uint32_t arch)
+{
+   /* On v7 the Bifrost compiler lowers both rotate instructions to its
+    * existing ballot/shuffle path. Qualify it in the validation build. */
+   return arch == 9 || arch == 11 ||
+          (arch == 7 && UNIFIED_API13_LAB && UNIFIED_VALIDATION_LAB);
+}
+
 static VkSubgroupFeatureFlags
 subgroup_operations_for_arch(uint32_t arch)
 {
@@ -544,13 +619,12 @@ subgroup_operations_for_arch(uint32_t arch)
              VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
              VK_SUBGROUP_FEATURE_QUAD_BIT;
    }
-   if (arch == 9 || arch == 11) {
+   if (subgroup_rotate_for_arch(arch))
       ops |= VK_SUBGROUP_FEATURE_VOTE_BIT |
              VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
              VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
              VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
              VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR;
-   }
    return ops;
 }
 
@@ -575,7 +649,7 @@ subgroup_size_control_for_arch(uint32_t arch)
 static bool
 draw_indirect_for_arch(uint32_t arch)
 {
-   return arch == 7 || arch == 9 || arch == 11;
+   return mali_arch_is_jm(arch) || mali_arch_is_csf(arch);
 }
 
 /* maxDrawIndirectCount. v11: the stream compares the count as a signed
@@ -586,7 +660,7 @@ max_draw_indirect_count_for_arch(uint32_t arch)
 {
    if (!draw_indirect_for_arch(arch))
       return 1;
-   return arch == 11 ? INT32_MAX : UINT16_MAX;
+   return arch >= 10 ? INT32_MAX : UINT16_MAX;
 }
 
 /* The shared-memory lowering emits cooperative stores followed by a
@@ -666,18 +740,10 @@ attachment_feedback_loop_lab(uint32_t arch)
    return value && strcmp(value, "1") == 0;
 }
 
-static bool
-subgroup_rotate_for_arch(uint32_t arch)
-{
-   /* On v7 the Bifrost compiler lowers both rotate instructions to its
-    * existing ballot/shuffle path. Qualify it in the validation build. */
-   return arch == 9 || arch == 11 ||
-          (arch == 7 && UNIFIED_API13_LAB && UNIFIED_VALIDATION_LAB);
-}
-
 static struct vk_device_extension_table
-device_extensions_for_arch(uint32_t arch)
+device_extensions(const struct mali_physical_device *pdev)
 {
+   const uint32_t arch = pdev->arch;
    struct vk_device_extension_table ext = mali_device_extensions;
    const bool shader_resources = vulkan13_shader_and_resource_features_for_arch(arch);
    ext.KHR_shader_subgroup_rotate = subgroup_rotate_for_arch(arch);
@@ -689,8 +755,8 @@ device_extensions_for_arch(uint32_t arch)
    ext.KHR_shader_subgroup_extended_types = subgroup_extended_types_for_arch(arch);
    ext.EXT_host_query_reset = arch == 7 || arch == 9 || arch == 11;
    ext.EXT_vertex_attribute_divisor = arch == 11;
-   ext.EXT_host_image_copy = mali_host_copy_enabled(arch);
-   ext.KHR_sampler_ycbcr_conversion = mali_ycbcr_enabled(arch);
+   ext.EXT_host_image_copy = mali_host_copy_enabled(pdev);
+   ext.KHR_sampler_ycbcr_conversion = mali_ycbcr_enabled(pdev);
    ext.KHR_uniform_buffer_standard_layout = arch == 9 || arch == 11 || UNIFIED_VALIDATION_LAB;
    ext.KHR_separate_depth_stencil_layouts = separate_depth_stencil_layouts_for_arch(arch);
    ext.KHR_zero_initialize_workgroup_memory = workgroup_zero_init_for_arch(arch);
@@ -736,7 +802,7 @@ device_extensions_for_arch(uint32_t arch)
  * blend shader reads it from there (load_blend_input_pan); on v7 Mesa's
  * Bifrost backend does both, as for panvk_v7.
  *
- * Reported on v7, v9 and v11. ARMSX2 then hardware-blends some draws into
+ * Reported on v7, v9, v10, v11 and v12. ARMSX2 then hardware-blends some draws into
  * 16-bit PS2 frames without the PS2's colour truncation, a few levels too
  * bright, as on every other driver that reports it; it saves those draws
  * a framebuffer read. Without it ARMSX2 also takes its render-target-read
@@ -749,7 +815,9 @@ dual_src_blend_for_arch(uint32_t arch)
    switch (arch) {
    case 7:
    case 9:
+   case 10:
    case 11:
+   case 12:
       return true;
    default:
       return false;
@@ -846,8 +914,9 @@ get_descriptor_indexing_features(struct vk_features *f, uint32_t arch)
  * where we can back them.
  */
 static void
-get_features(struct vk_features *f, uint32_t arch)
+get_features(struct vk_features *f, const struct mali_physical_device *pdev)
 {
+   const uint32_t arch = pdev->arch;
    const bool shader_resources = vulkan13_shader_and_resource_features_for_arch(arch);
 
    *f = (struct vk_features) {
@@ -867,7 +936,7 @@ get_features(struct vk_features *f, uint32_t arch)
       .drawIndirectCount = draw_indirect_for_arch(arch),
       .depthClamp = true,
       .depthBiasClamp = true,
-      /* v7 and v11 (not v9): clip distances are varyings the fragment
+      /* v7, v10, v11 and v12 (not v9): clip distances are varyings the fragment
        * shader tests and discards on (mali_shader.c, "Clip distances").
        * The test is per pixel, at the pixel centre, so under
        * multisampling the clipped edge is not antialiased; and with a
@@ -875,7 +944,7 @@ get_features(struct vk_features *f, uint32_t arch)
        * discards or writes memory, depth or stencil, clipped fragments
        * still write depth and stencil. Cull distances are not
        * supported. */
-      .shaderClipDistance = arch == 7 || arch == 11,
+      .shaderClipDistance = arch == 7 || mali_arch_is_csf(arch),
       .fillModeNonSolid = false,
       .depthBounds = false,
       .wideLines = false,
@@ -977,8 +1046,8 @@ get_features(struct vk_features *f, uint32_t arch)
       .privateData = true,
       .pipelineCreationCacheControl = true,
       .hostQueryReset = arch == 7 || arch == 9 || arch == 11,
-      .hostImageCopy = mali_host_copy_enabled(arch),
-      .samplerYcbcrConversion = mali_ycbcr_enabled(arch),
+      .hostImageCopy = mali_host_copy_enabled(pdev),
+      .samplerYcbcrConversion = mali_ycbcr_enabled(pdev),
       /* VTN lowers explicit SPIR-V UBO offsets/array/matrix strides to
        * byte-addressed loads. Descriptor lowering does not replace them
        * with std140 padding; the FS FAU path also retains byte offsets.
@@ -1067,23 +1136,34 @@ sample_counts(unsigned bytes_per_pixel, unsigned tilebuf_bytes)
 
 /*
  * v11 (G615): 32 KiB when the low byte of core_features is 3 or 4, else
- * 16 KiB. v9: a fixed 16 KiB for every part. The four Arm drivers we have
+ * 16 KiB. v10: 32 KiB on the G610 (product major 7), as Mesa's model table
+ * has it; 16 KiB on the G710, which the table does not list. v9: a fixed 16 KiB for every part. The four Arm drivers we have
  * for arch 9 (G77, and G57 from three vendors) all store the same constant
  * whatever core_features says, and Mesa's model table gives the G57 and
  * G68 the same 16 KiB.
  *
  * v7: Mesa's model table gives the G52 (arch minor 2) 16 KiB of colour
  * tile buffer and the G52 r1 (arch minor 4) 8 KiB. Any arch minor from 4
- * on is taken as the r1, any below as the G52.
+ * on is taken as the r1, any below as the G52. G31 and G51 have 8 KiB.
  */
 static unsigned
 tilebuf_budget(const struct mali_kbase_gpu_props *p)
 {
-   if (p->arch_major == 7)
+   if (p->arch_major == 7) {
+      unsigned product = p->product_id & 0xf00f;
+      if (product == 0x7000 || product == 0x7003)
+         return 8192;
       return p->arch_minor >= 4 ? 8192 : 16384;
+   }
    if (p->arch_major == 9)
       return 16384;
    unsigned variant = p->core_features & 0xff;
+   if (p->arch_major == 10) {
+      const unsigned product = p->product_id & 0xf00f;
+      if (product == 0xa002 || product == 0xa007)
+         return 32768;
+      return 16384;
+   }
    return (variant == 3 || variant == 4) ? 32768 : 16384;
 }
 
@@ -1109,6 +1189,8 @@ unsigned mali_physical_device_tilebuf_color_bytes(const struct mali_physical_dev
 unsigned
 mali_physical_device_tilebuf_color_bytes(const struct mali_physical_device *pdev)
 {
+   if (pdev->arch == 10 && pdev->model)
+      return pdev->model->tilebuffer.color_size;
    return tilebuf_budget(&pdev->props);
 }
 
@@ -1127,8 +1209,9 @@ hash_uuid(uint8_t out[VK_UUID_SIZE], const void *data, size_t size)
  * commit made every driver update start with an empty cache. It hashes
  * the architecture's shader cache ID (a hash of every source that can
  * change that architecture's shader binaries, src/vk/gen_shader_cache_id.py:
- * MALI_SHADER_CACHE_ID for the G615, MALI_SHADER_CACHE_ID_V9 for the G57,
- * MALI_SHADER_CACHE_ID_V7 for the G52) and the GPU ID.
+ * MALI_SHADER_CACHE_ID for the G615, MALI_SHADER_CACHE_ID_V10 for the G610
+ * and G710, MALI_SHADER_CACHE_ID_V9 for the G57, MALI_SHADER_CACHE_ID_V7 for
+ * the G52) and the GPU ID.
  */
 static void
 pipeline_cache_uuid(uint8_t out[VK_UUID_SIZE], const char *cache_id, size_t cache_id_size,
@@ -1174,6 +1257,20 @@ vulkan13_lab_for_gpu(const struct mali_kbase_gpu_props *p)
    }
 }
 
+bool
+mali_api14_profile_enabled(const struct mali_physical_device *pdev)
+{
+   if (mali_api14_lab_arch(pdev->arch))
+      return true;
+
+   /* Use the same default for the advertised version, YCbCr and host copy.
+    * The G57 validation profile covers its two product IDs, not other v9 GPUs. */
+   const uint32_t product = pdev->props.product_id & 0xf00f;
+   return UNIFIED_API14_LAB && UNIFIED_VALIDATION_LAB &&
+          (product == 0x9001 || product == 0x9003) &&
+          debug_get_bool_option("UNIFIED_G57_VULKAN14", true);
+}
+
 static void
 get_properties(const struct mali_physical_device *pdev, const char *name,
                struct vk_properties *props)
@@ -1181,10 +1278,14 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    const struct mali_kbase_gpu_props *p = &pdev->props;
    const VkSampleCountFlags samples = mali_physical_device_sample_counts(pdev, 4);
    const bool core13 = vulkan13_lab_for_gpu(p);
-   uint32_t api_version = mali_api_version_for_arch(pdev->arch);
+   uint32_t api_version = mali_physical_device_limited_clper(pdev) ?
+      MALI_API_BASE_VERSION : mali_api_version_for_arch(pdev->arch);
    if (core13) {
-      const bool core14 = mali_api14_lab_arch(pdev->arch) && pdev->timestamp_hz &&
-                          mali_ycbcr_enabled(pdev->arch) && mali_host_copy_enabled(pdev->arch);
+      /* The validation build provides mandatory maintenance5, robustness
+       * and float-controls features. */
+      const bool core14 = UNIFIED_VALIDATION_LAB && mali_api14_profile_enabled(pdev) &&
+                          pdev->timestamp_hz &&
+                          mali_ycbcr_enabled(pdev) && mali_host_copy_enabled(pdev);
       api_version = VK_MAKE_API_VERSION(0, 1, core14 ? 4 : 3, VK_HEADER_VERSION);
    }
    /* Keep the existing byte-aligned view contract. Neither texel descriptor
@@ -1196,7 +1297,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    uint32_t wg = MIN2(p->max_workgroup_size, p->max_barrier_size);
    if (!wg)
       wg = 128;
-   const uint32_t subgroup_size = pan_subgroup_size(pdev->arch);
+   const uint32_t subgroup_size = bifrost_subgroup_size(pdev->arch, pdev->model);
    const bool subgroup_control = subgroup_size_control_for_arch(pdev->arch);
    const bool inline_uniform = vulkan13_shader_and_resource_features_for_arch(pdev->arch);
 
@@ -1281,7 +1382,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .maxCullDistances = 0,
       .maxCombinedClipAndCullDistances = 0,
       .discreteQueuePriorities = 2,
-      .pointSizeRange = { 1.0f, 1024.0f },
+      .pointSizeRange = { 1.0f, MALI_MAX_POINT_SIZE },
       .lineWidthRange = { 1.0f, 1.0f },
       .pointSizeGranularity = 0.0625f,
       .lineWidthGranularity = 0.0f,
@@ -1403,9 +1504,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .independentResolveNone = pdev->arch == 11,
       .independentResolve = false,
 
-      .copySrcLayoutCount = mali_host_copy_enabled(pdev->arch) ? MALI_HOST_COPY_LAYOUT_COUNT : 0,
+      .copySrcLayoutCount = mali_host_copy_enabled(pdev) ? MALI_HOST_COPY_LAYOUT_COUNT : 0,
       .pCopySrcLayouts = mali_host_copy_layouts,
-      .copyDstLayoutCount = mali_host_copy_enabled(pdev->arch) ? MALI_HOST_COPY_LAYOUT_COUNT : 0,
+      .copyDstLayoutCount = mali_host_copy_enabled(pdev) ? MALI_HOST_COPY_LAYOUT_COUNT : 0,
       .pCopyDstLayouts = mali_host_copy_layouts,
       .optimalTilingLayoutUUID = "UHIC-color-1",
       .identicalMemoryTypeRequirements = false,
@@ -1422,7 +1523,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
 
       /* The supported YCbCr formats use at most three sampled planes.
        * Block-compatible views are single-layer, and there is no FSR. */
-      .maxCombinedImageSamplerDescriptorCount = mali_ycbcr_enabled(pdev->arch) ? 3 : 1,
+      .maxCombinedImageSamplerDescriptorCount = mali_ycbcr_enabled(pdev) ? 3 : 1,
       .earlyFragmentMultisampleCoverageAfterSampleCounting = true,
       .earlyFragmentSampleMaskTestBeforeSampleCounting = true,
       .depthStencilSwizzleOneSupport = false,
@@ -1500,7 +1601,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
     * 4096 16-byte entries (genxml v7.xml). Warps are 8 lanes
     * (pan_subgroup_size).
     */
-   if (p->arch_major == 11) {
+   if (mali_arch_is_csf(p->arch_major)) {
       props->maxClipDistances = MALI_V11_MAX_CLIP_DISTANCES;
       props->maxCombinedClipAndCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
    }
@@ -1605,6 +1706,12 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    else if (p->arch_major == 9)
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V9,
                           sizeof(MALI_SHADER_CACHE_ID_V9), p->gpu_id);
+   else if (p->arch_major == 10)
+      pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V10,
+                          sizeof(MALI_SHADER_CACHE_ID_V10), p->gpu_id);
+   else if (p->arch_major == 12)
+      pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V12,
+                          sizeof(MALI_SHADER_CACHE_ID_V12), p->gpu_id);
    else
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID,
                           sizeof(MALI_SHADER_CACHE_ID), p->gpu_id);
@@ -1774,19 +1881,26 @@ physical_device_create(struct mali_instance *instance, unsigned node, const char
                                pdev->arch >= 10 ? pdev->props.core_features & 0xff : 0,
                                pdev->props.core_count, pdev->props.gpu_features);
    const enum mali_kbase_frontend frontend = kb->frontend;
+   bool sync_files = true;
+   if (frontend == MALI_KBASE_FRONTEND_JM && kb->uk_minor < 22) {
+      int stream_fd;
+      sync_files = mali_kbase_stream_create(kb, "Unified probe", &stream_fd) ==
+                   MALI_KBASE_SUCCESS;
+      if (sync_files)
+         close(stream_fd);
+   }
    mali_kbase_destroy(kb);
 
-   /* The arch has to match the frontend the kernel speaks: CSF with v11,
-    * the job manager with v7 and v9. */
+   /* The device architecture must match the kernel frontend. */
    const bool arch_ok =
-      (pdev->arch == MALI_PAN_ARCH && frontend == MALI_KBASE_FRONTEND_CSF) ||
+      (mali_arch_is_csf(pdev->arch) && frontend == MALI_KBASE_FRONTEND_CSF) ||
       (mali_arch_is_jm(pdev->arch) && frontend == MALI_KBASE_FRONTEND_JM);
    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
    if (!arch_ok || !mali_device_name(&pdev->props, name, sizeof(name))) {
       mesa_logw("Unified: skipping %s: GPU product 0x%04x (arch %u) is not "
-                "one this driver was built for (arch %u, arch 9, or the "
-                "Mali-G52 or Mali-G76 of arch 7)", path,
-                pdev->props.product_id, pdev->props.arch_major, MALI_PAN_ARCH);
+                "supported by the active kernel frontend and this build "
+                "(Bifrost v7, Valhall v9/v10/v11, 5th Gen v12)", path,
+                pdev->props.product_id, pdev->props.arch_major);
       vk_free(&instance->vk.alloc, pdev);
       return VK_ERROR_INCOMPATIBLE_DRIVER;
    }
@@ -1807,12 +1921,20 @@ physical_device_create(struct mali_instance *instance, unsigned node, const char
 
    struct vk_features features;
    struct vk_properties props;
-   get_features(&features, pdev->arch);
+   get_features(&features, pdev);
+   if (pdev->arch == 7 && (pdev->props.product_id & 0xf00f) == 0x7000 &&
+       pdev->model)
+      features.samplerAnisotropy = pan_rev(pdev->props.gpu_id) >=
+                                  pdev->model->min_rev_anisotropic;
+   if (mali_physical_device_limited_clper(pdev)) {
+      features.shaderSampledImageArrayNonUniformIndexing = false;
+      features.shaderImageGatherExtended = false;
+   }
    features.textureCompressionBC = bc_formats_complete(pdev);
    get_properties(pdev, name, &props);
 
    struct vk_device_extension_table extensions =
-      device_extensions_for_arch(pdev->arch);
+      device_extensions(pdev);
    features.attachmentFeedbackLoopLayout = attachment_feedback_loop_lab(pdev->arch);
    extensions.EXT_attachment_feedback_loop_layout = features.attachmentFeedbackLoopLayout;
 
@@ -1853,11 +1975,18 @@ physical_device_create(struct mali_instance *instance, unsigned node, const char
 
    pdev->vk.supported_sync_types = pdev->arch == 7 ? mali_v7_sync_types()
                                    : pdev->arch == 9 ? mali_v9_sync_types()
+                                                     : pdev->arch == 10 ? mali_v10_sync_types()
+                                   : pdev->arch == 12 ? mali_v12_sync_types()
                                                      : mali_v11_sync_types();
+   if (!sync_files)
+      pdev->vk.supported_sync_types = pdev->arch == 7 ?
+         mali_v7_sync_types_no_sync_file() : mali_v9_sync_types_no_sync_file();
 
    /* Compiled shaders are what pipeline caches hold. */
    pdev->vk.pipeline_cache_import_ops = pdev->arch == 7 ? mali_v7_pipeline_cache_import_ops
                                         : pdev->arch == 9 ? mali_v9_pipeline_cache_import_ops
+                                                          : pdev->arch == 10 ? mali_v10_pipeline_cache_import_ops
+                                        : pdev->arch == 12 ? mali_v12_pipeline_cache_import_ops
                                                           : mali_v11_pipeline_cache_import_ops;
 
 #ifndef __ANDROID__

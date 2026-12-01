@@ -399,11 +399,6 @@ dispatch_elems(struct mali_cmd_buffer *cmd, enum mali_meta_shader m,
    if (!s)
       return;
    const unsigned elem = meta_elem_size(m);
-#if PAN_ARCH < 9
-   /* The buffer memory written, for the v7 indexed draws
-    * (mali_v7_note_buffer_write). */
-   mali_v7_note_buffer_write(cmd, *dst, elems * elem);
-#endif
 
    while (elems) {
       uint32_t n = (uint32_t)MIN2(elems, META_MAX_ELEMS);
@@ -531,13 +526,6 @@ MALI_PER_ARCH(CmdCopyQueryPoolResultsToMemoryKHR)(VkCommandBuffer commandBuffer,
    /* A copy that waits is after every query operation recorded so far. */
    if (flags & VK_QUERY_RESULT_WAIT_BIT)
       MALI_PER_ARCH(cmd_query_fence)(cmd, true);
-
-#if PAN_ARCH < 9
-   const uint64_t result_size = flags & VK_QUERY_RESULT_64_BIT ? 8 : 4;
-   const uint64_t per_query = result_size * (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT ? 2 : 1);
-   mali_v7_note_buffer_write(cmd, pDstRange->address,
-                             (queryCount - 1) * pDstRange->stride + per_query);
-#endif
 
    struct meta_query_push push = {
       .val = mali_query_val_va(pool, firstQuery),

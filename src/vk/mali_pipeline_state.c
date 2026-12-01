@@ -34,6 +34,13 @@
  *  - the Depth/stencil descriptor has no separated dependency tracking;
  *  - the depth/stencil update may be weak-early (pan_earlyzs.c forces it
  *    early from v11 only).
+ *
+ * On v10 (genxml v10.xml): DCD Flags 0 has no conservative rasterization
+ * or cull-zero-area either, DCD Flags 1 an 8-bit render target mask, DCD
+ * Flags 2 the tile-buffer masks but not the no-shader-depth/stencil-read
+ * bits, and the Depth/stencil bit v11 calls separated dependency tracking
+ * is "shader read-only Z/S", left clear; the update may be weak-early as
+ * on v9.
  */
 
 #ifndef PAN_ARCH
@@ -698,7 +705,10 @@ pack_zsd(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
          cfg.depth_clamp_mode = MALI_DEPTH_CLAMP_MODE_BOUNDS;
 
       if (in->fs) {
-#if PAN_ARCH >= 10
+         /* The same bit is Shader Read Only Z/S on v10, which the
+          * early-ZS choice above never asks for (panvk sets it only for
+          * a read-only tile-buffer read it can prove); v12 has neither. */
+#if PAN_ARCH == 11
          cfg.separated_dependency_tracking = true;
 #endif
          cfg.depth_source = in->fs->info.fs.writes_depth ?
@@ -828,9 +838,9 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
    out->prim = prim;
    if (fs) {
       out->rt_written = color_attachment_written_mask(fs, &dyn->cal);
-      /* CSF's DCD masks must match the blend descriptors. In particular,
-       * a depth/occlusion draw may export color with all color writes off. */
-      if (PAN_ARCH == 11)
+      /* The DCD mask must match the blend descriptors. A depth-only draw
+       * can have fragment color outputs with all writes masked. */
+      if (PAN_ARCH >= 9)
          out->rt_written &= blend_written_mask(out);
       out->rt_read = color_attachment_read_mask(fs, &dyn->ial, rt_mask);
       modifies_coverage = fs->info.fs.writes_coverage || fs->info.fs.can_discard || a2c;
@@ -950,7 +960,9 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
           * WRC 3 got light vertical streaks a few pixels wide and Katamari
           * Damacy changed at 2x upscale and above, on the G57 and the G615.
           * Those draws are excluded the same way forward pixel kill
-          * excludes them. */
+          * excludes them. A v9 depth-only draw in a color pass can also
+          * make an earlier color draw fail depth before writing color. */
+#if PAN_ARCH < 12
          cfg.allow_primitive_reorder =
             has_depth(in->rp) && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable &&
             (dyn->ds.depth.compare_op == VK_COMPARE_OP_LESS ||
@@ -959,10 +971,12 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
              dyn->ds.depth.compare_op == VK_COMPARE_OP_GREATER_OR_EQUAL) &&
             !dyn->ds.stencil.test_enable && !oq && !out->any_dest_read &&
             !(out->rt_read & out->rt_written) &&
+            (PAN_ARCH != 9 || !(rt_mask & ~out->rt_written)) &&
             !(dyn->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT) &&
             !feedback_loop;
+#endif
          cfg.scissor_to_bounding_box = true;
-#if PAN_ARCH >= 10
+#if PAN_ARCH == 11
          cfg.conservative_rast_mode =
             rs->conservative_mode == VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT ?
                MALI_CONSERVATIVE_RAST_MODE_OVER_ESTIMATE :
@@ -987,10 +1001,12 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
    pan_pack(&dcd2, DCD_FLAGS_2, cfg) {
       cfg.read_mask = out->rt_read;
       cfg.write_mask = out->rt_written;
+#if PAN_ARCH >= 11
       if (fs) {
          cfg.no_shader_depth_read = !attachment_read(fs, dyn->ial.depth_att);
          cfg.no_shader_stencil_read = !attachment_read(fs, dyn->ial.stencil_att);
       }
+#endif
    }
    out->dcd2 = dcd2.opaque[0];
 #else

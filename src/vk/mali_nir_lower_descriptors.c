@@ -32,6 +32,7 @@
 
 #include "mali_shader.h"
 
+#include "mali_nir_mirror_offset.h"
 #include "nir_builder.h"
 #include "panfrost/compiler/pan_nir.h"
 #include "util/hash_table.h"
@@ -51,6 +52,7 @@ struct lower_desc_ctx {
    const struct mali_descriptor_set_layout *set_layouts[MALI_MAX_SETS];
    struct hash_table_u64 *ht;
    bool add_bounds_checks;
+   bool mirror_offset_phase;
    uint32_t used_set_mask;
    uint32_t dummy_sampler_handle;
    uint32_t dyn_bufs_start;
@@ -193,6 +195,37 @@ get_resource_deref_binding(nir_deref_instr *deref, uint32_t *set,
    *binding = deref->var->data.binding;
 }
 
+static void
+lower_mirror_offset_phase(nir_builder *b, nir_tex_instr *tex)
+{
+   if (!mali_has_mirrored_offset(tex))
+      return;
+
+   nir_def *texture = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+   nir_def *sampler = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
+   if (!texture || !sampler)
+      return;
+
+   /* The v9 and v11 texture headers store width/height in word 1 and the
+    * level count in word 2. Depth is the low half of word 7. */
+   nir_def *sampler_words = pan_nir_load_va_desc(b, 4, 32, sampler, 0);
+   nir_def *header = pan_nir_load_va_desc(b, 4, 32, texture, 0);
+   nir_def *width_height = nir_channel(b, header, 1);
+   nir_def *dims[3];
+   unsigned count = 0;
+   dims[count++] = nir_iand_imm(b, width_height, 0xffff);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D)
+      dims[count++] = nir_ushr_imm(b, width_height, 16);
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
+      dims[count++] = nir_iand_imm(b, pan_nir_load_va_desc(b, 1, 32, texture, 28), 0xffff);
+
+   nir_def *size = nir_iadd_imm(b, nir_vec(b, dims, count), 1);
+   nir_def *levels = nir_iadd_imm(b, nir_ubitfield_extract_imm(b, nir_channel(b, header, 2), 16, 5), 1);
+   nir_def *lod = mali_mirrored_offset_explicit_lod(tex);
+   mali_lower_mirrored_offset(b, tex, sampler_words, levels, size, lod,
+                              lod ? nir_channel(b, header, 3) : NULL);
+}
+
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
 {
@@ -217,6 +250,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
    nir_def *plane_src = nir_steal_tex_src(tex, nir_tex_src_plane);
    const unsigned plane = plane_src ? nir_src_as_uint(nir_src_for_ssa(plane_src)) : 0;
    int sampler_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   const bool has_sampler = sampler_src_idx >= 0;
    if (sampler_src_idx >= 0) {
 
       nir_deref_instr *deref = nir_src_as_deref(tex->src[sampler_src_idx].src);
@@ -267,6 +301,9 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
       nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, handle);
       progress = true;
    }
+
+   if (ctx->mirror_offset_phase && has_sampler)
+      lower_mirror_offset_phase(b, tex);
 
    return progress;
 }
@@ -503,7 +540,8 @@ VkResult
 mali_nir_lower_descriptors(nir_shader *nir,
                            const struct vk_pipeline_robustness_state *rs,
                            const struct vk_pipeline_layout *layout,
-                           struct mali_shader_desc_info *desc_info)
+                           struct mali_shader_desc_info *desc_info,
+                           bool mirror_offset_phase)
 {
    struct lower_desc_ctx ctx = {
       .stage = nir->info.stage,
@@ -512,6 +550,7 @@ mali_nir_lower_descriptors(nir_shader *nir,
          rs->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
       .driver_table_prefix = desc_info->driver_table_prefix,
+      .mirror_offset_phase = mirror_offset_phase,
    };
    bool progress = false;
 

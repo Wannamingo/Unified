@@ -19,11 +19,12 @@ VkImageLayout mali_host_copy_layouts[MALI_HOST_COPY_LAYOUT_COUNT] = {
 };
 
 bool
-mali_host_copy_enabled(uint32_t arch)
+mali_host_copy_enabled(const struct mali_physical_device *pdev)
 {
+   const uint32_t arch = pdev->arch;
    const bool supported = arch == 11 ||
       (UNIFIED_API13_LAB && UNIFIED_VALIDATION_LAB && (arch == 7 || arch == 9));
-   return supported && debug_get_bool_option("UNIFIED_HOST_IMAGE_COPY", mali_api14_lab_arch(arch));
+   return supported && debug_get_bool_option("UNIFIED_HOST_IMAGE_COPY", mali_api14_profile_enabled(pdev));
 }
 
 static bool

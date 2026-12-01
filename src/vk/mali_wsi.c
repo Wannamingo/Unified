@@ -9,17 +9,16 @@
  * the acquire and release fences, matching the blob's behaviour.
  *
  * Mostly frontend-neutral: gralloc usage, binding a buffer and acquire
- * touch nothing that differs between the
- * command-stream frontend (v11) and the job manager (v7 and v9) -- acquire
- * goes through the runtime's own sync-file import, which already
- * dispatches to whichever vk_sync type the physical device chose -- so
- * they are compiled once, in the CSF build (mali_wsi_gralloc_usage,
- * mali_wsi_image_bind_buffer, mali_wsi_acquire below). Release reads a
- * mali_sync's payload directly (its req[] has a different meaning and size
- * per frontend, mali_jm.h vs mali_queue.h), so it is compiled per
- * architecture, like mali_sync.c;
+ * touch nothing that differs between the command-stream frontend (v10,
+ * v11) and the job manager (v7 and v9) -- acquire goes through the
+ * runtime's own sync-file import, which already dispatches to whichever
+ * vk_sync type the physical device chose -- so they are compiled once,
+ * without a PAN_ARCH (mali_wsi_gralloc_usage, mali_wsi_image_bind_buffer,
+ * mali_wsi_acquire below). Release reads a mali_sync's payload directly
+ * (its req[] has a different meaning and size per frontend, mali_jm.h vs
+ * mali_queue.h), so it is compiled per architecture, like mali_sync.c;
  * mali_wsi_release (compiled once, next to the other three) dispatches to
- * the queue's frontend.
+ * the device's arch.
  */
 
 #include "mali_wsi.h"
@@ -60,7 +59,7 @@
 #define wsi_errorf(obj, result, ...)                                            \
    (mesa_loge("Unified: WSI: " __VA_ARGS__), vk_errorf(obj, result, __VA_ARGS__))
 
-#if PAN_ARCH >= 10
+#ifndef PAN_ARCH
 
 /* ---------------------------------------------------------------------- */
 /* Gralloc usage                                                           */
@@ -85,7 +84,7 @@ mali_wsi_arch_no_afbc_usage(unsigned arch, const char *property_value)
 {
    bool fallback;
    const uint64_t bits = mali_wsi_no_afbc_usage(property_value, &fallback);
-   return fallback && arch == 11 ? 0x0200000000000000ull : bits;
+   return fallback && (arch == 11 || arch == 12) ? 0x0200000000000000ull : bits;
 }
 
 #ifndef VK_USE_PLATFORM_ANDROID_KHR
@@ -225,51 +224,9 @@ gralloc_layout(struct mali_device *dev, struct mali_image *image, uint32_t strid
    return VK_SUCCESS;
 }
 
-/* Imported as the blob imports native buffers: kbase MEM_IMPORT of the
- * dma-buf, then a sticky map. The fd belongs to gralloc; the memory object
- * owns a dup. A refusal is logged where it happens (mali_device_memory.c). */
-static VkResult
-gralloc_import(struct mali_device *dev, struct mali_image *image, int dmabuf_fd,
-               const VkAllocationCallbacks *alloc)
-{
-   int fd = fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
-   if (fd < 0) {
-      const int err = errno;
-      return wsi_errorf(dev, err == EMFILE ? VK_ERROR_TOO_MANY_OBJECTS :
-                             err == EBADF ? VK_ERROR_INVALID_EXTERNAL_HANDLE :
-                                            VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "cannot duplicate the gralloc buffer's fd %d: %s", dmabuf_fd,
-                       strerror(err));
-   }
-   const VkImportMemoryFdInfoKHR import = {
-      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-      .fd = fd,
-   };
-   const VkMemoryAllocateInfo ai = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = &import,
-      .allocationSize = image->size,
-      .memoryTypeIndex = MALI_MEMORY_TYPE_UNCACHED,
-   };
-   VkDeviceMemory mem_h;
-   VkResult result = mali_AllocateMemory(mali_device_to_handle(dev), &ai, alloc, &mem_h);
-   if (result != VK_SUCCESS) {
-      close(fd);
-      return result;
-   }
-
-   struct mali_device_memory *mem = mali_device_memory_from_handle(mem_h);
-   image->wsi_mem = mem;
-   image->mem = mem;
-   image->mem_offset = 0;
-   image->base = mali_device_memory_gpu_va(mem, 0);
-   return VK_SUCCESS;
-}
-
 VkResult
 mali_wsi_image_bind_buffer(struct mali_device *dev, struct mali_image *image, int dmabuf_fd,
-                           uint32_t stride_px, const VkAllocationCallbacks *alloc)
+                           uint32_t stride_px)
 {
    VkResult result = gralloc_layout(dev, image, stride_px);
    if (result != VK_SUCCESS)
@@ -277,7 +234,7 @@ mali_wsi_image_bind_buffer(struct mali_device *dev, struct mali_image *image, in
    if (dmabuf_fd < 0)
       return wsi_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                        "gralloc buffer without a dma-buf");
-   return gralloc_import(dev, image, dmabuf_fd, alloc);
+   return mali_wsi_import_dmabuf(dev, image, dmabuf_fd, image->size);
 }
 
 /*
@@ -390,8 +347,7 @@ gralloc_log_image(const struct mali_image *image, uint32_t stride_px, unsigned n
 
 VkResult
 mali_wsi_image_bind_gralloc_fds(struct mali_device *dev, struct mali_image *image,
-                                const int *fds, unsigned nfds, uint32_t stride_px,
-                                const VkAllocationCallbacks *alloc)
+                                const int *fds, unsigned nfds, uint32_t stride_px)
 {
    static int logged_first;
 
@@ -412,7 +368,7 @@ mali_wsi_image_bind_gralloc_fds(struct mali_device *dev, struct mali_image *imag
       for (unsigned i = 0; i < n; i++) {
          if (gralloc_fd_class(&cand[i], image->size) != pass)
             continue;
-         cand[i].tried = gralloc_import(dev, image, cand[i].fd, alloc);
+         cand[i].tried = mali_wsi_import_dmabuf(dev, image, cand[i].fd, image->size);
          if (cand[i].tried == VK_SUCCESS) {
             /* The first buffer of the process is logged whole: what the
              * gralloc hands out is the first thing to look at when a
@@ -534,8 +490,7 @@ arm_gralloc_stride_px(const int *handle, const struct mali_image *image, const c
 
 VkResult
 mali_wsi_image_bind_native_handle(struct mali_device *dev, struct mali_image *image,
-                                  const int *handle, int stride_px,
-                                  const VkAllocationCallbacks *alloc)
+                                  const int *handle, int stride_px)
 {
    static int logged_derived;
 
@@ -557,7 +512,7 @@ mali_wsi_image_bind_native_handle(struct mali_device *dev, struct mali_image *im
    }
 
    return mali_wsi_image_bind_gralloc_fds(dev, image, handle + 3, (unsigned)handle[1],
-                                          (uint32_t)stride_px, alloc);
+                                          (uint32_t)stride_px);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -608,8 +563,9 @@ mali_wsi_acquire(struct mali_device *dev, int fd, VkSemaphore semaphore, VkFence
       if (result == VK_SUCCESS)
          sem_fd = -1;
       else
-         MALI_PER_ARCH(sync_file_log_error)(dev, "vkAcquireImageANDROID: semaphore import of",
-                                            sem_fd, vk_Result_to_str(result));
+         mali_arch_dispatch(mali_device_physical(dev)->arch, sync_file_log_error, dev,
+                            "vkAcquireImageANDROID: semaphore import of", sem_fd,
+                            vk_Result_to_str(result));
    }
    if (result == VK_SUCCESS && fence) {
       const VkImportFenceFdInfoKHR info = {
@@ -623,8 +579,9 @@ mali_wsi_acquire(struct mali_device *dev, int fd, VkSemaphore semaphore, VkFence
       if (result == VK_SUCCESS)
          fence_fd = -1;
       else
-         MALI_PER_ARCH(sync_file_log_error)(dev, "vkAcquireImageANDROID: fence import of",
-                                            fence_fd, vk_Result_to_str(result));
+         mali_arch_dispatch(mali_device_physical(dev)->arch, sync_file_log_error, dev,
+                            "vkAcquireImageANDROID: fence import of", fence_fd,
+                            vk_Result_to_str(result));
    }
 
    if (sem_fd >= 0)
@@ -634,13 +591,33 @@ mali_wsi_acquire(struct mali_device *dev, int fd, VkSemaphore semaphore, VkFence
    return result;
 }
 
-#endif /* PAN_ARCH >= 10 */
+/* ---------------------------------------------------------------------- */
+/* Release                                                                 */
+
+/*
+ * vkQueueSignalReleaseImageANDROID's entry point (mali_android.c) and the
+ * host tests call this name; it picks the variant of the device's arch
+ * (defined when this same file is built per arch, below).
+ */
+MALI_PER_ARCH_DECL(VkResult, wsi_release, (struct mali_queue *queue, uint32_t count,
+                                           const VkSemaphore *semaphores, int *out_fd));
+
+VkResult
+mali_wsi_release(struct mali_queue *queue, uint32_t count, const VkSemaphore *semaphores,
+                 int *out_fd)
+{
+   struct mali_device *dev = container_of(queue->vk.base.device, struct mali_device, vk);
+   return mali_arch_dispatch(mali_device_physical(dev)->arch, wsi_release, queue, count,
+                             semaphores, out_fd);
+}
+
+#else /* PAN_ARCH */
 
 /* ---------------------------------------------------------------------- */
 /* Release (per architecture: see the file comment)                        */
 
 /* How many uint64_t slots a mali_sync's req[] holds here: the done value
- * per CSF subqueue on v11, the submission number and tracker atom on v7
+ * per CSF subqueue on v10, v11 and v12, the submission number and tracker atom on v7
  * and v9 (mali_jm.h's MALI_SYNC_REQ_COUNT). Local to this function: the
  * rest of the file never looks inside a mali_sync. */
 #if PAN_ARCH < 10
@@ -650,8 +627,8 @@ mali_wsi_acquire(struct mali_device *dev, int fd, VkSemaphore semaphore, VkFence
 #endif
 
 /* Declared here, not in mali_queue.h/mali_jm.h: only this file defines and
- * calls the per-arch body (the dispatcher below declares the job-manager
- * variants itself, with MALI_PER_JM_ARCH_DECL). */
+ * calls the per-arch body (mali_wsi_release, above in the build without a
+ * PAN_ARCH). */
 VkResult MALI_PER_ARCH(wsi_release)(struct mali_queue *queue, uint32_t count,
                                     const VkSemaphore *semaphores, int *out_fd);
 
@@ -665,6 +642,9 @@ MALI_PER_ARCH(wsi_release)(struct mali_queue *queue, uint32_t count, const VkSem
    *out_fd = -1;
 
    STACK_ARRAY(int, fds, count);
+   if (!fds)
+      return wsi_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                        "cannot allocate release fence waits");
    uint32_t nfds = 0;
    uint64_t req[MALI_WSI_SYNC_REQ_COUNT] = {0};
 
@@ -733,27 +713,4 @@ out:
 
 #undef MALI_WSI_SYNC_REQ_COUNT
 
-#if PAN_ARCH >= 10
-/*
- * vkQueueSignalReleaseImageANDROID's entry point (mali_android.c) and the
- * host tests call this name; mali_v7_wsi_release and mali_v9_wsi_release
- * are the other variants (defined when this same file is built at
- * PAN_ARCH=7 and 9 into malisx2_vk_v7 and malisx2_vk_v9, always linked
- * next to this CSF build). Compiled once here, like the three functions
- * above.
- */
-MALI_PER_JM_ARCH_DECL(VkResult, wsi_release, (struct mali_queue *queue, uint32_t count,
-                                              const VkSemaphore *semaphores, int *out_fd));
-
-VkResult
-mali_wsi_release(struct mali_queue *queue, uint32_t count, const VkSemaphore *semaphores,
-                 int *out_fd)
-{
-   if (queue->jm) {
-      struct mali_device *dev = container_of(queue->vk.base.device, struct mali_device, vk);
-      const uint32_t arch = mali_device_physical(dev)->arch;
-      return mali_jm_arch_dispatch(arch, wsi_release, queue, count, semaphores, out_fd);
-   }
-   return MALI_PER_ARCH(wsi_release)(queue, count, semaphores, out_fd);
-}
-#endif
+#endif /* PAN_ARCH */

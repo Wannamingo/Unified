@@ -64,11 +64,15 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
    if (!queryCount)
       return;
 
+   /* Reset is ordered with the earlier and later uses of these slots.
+    * In particular, an earlier fragment job can still write availability. */
+   MALI_PER_ARCH(cmd_query_fence)(cmd, true);
+
    /* A few queries (ARMSX2 resets two at a time): Write Value jobs, one per
     * counter and one for the availability word. */
    if ((uint64_t)queryCount * (pool->val_count + 1) <= 2 * MALI_QUERY_RESET_JOBS_MAX) {
       /* Not valid inside a render pass instance (Vulkan). */
-      struct mali_jm_chain *c = mali_jm_cmd_vtc_value(cmd);
+      struct mali_jm_chain *c = mali_jm_cmd_vtc_transfer(cmd);
       if (!c)
          return;
       for (uint32_t i = 0; i < queryCount; i++) {
@@ -81,16 +85,11 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
                                       mali_query_avail_va(pool, firstQuery + i), 0, true))
             return;
       }
-      return;
+   } else {
+      /* A large pool can be reset with a single fill over the slots. */
+      MALI_PER_ARCH(cmd_fill_addr)(cmd, mali_query_val_va(pool, firstQuery),
+                                   (uint64_t)queryCount * pool->val_stride, 0);
    }
-
-   /* Many (a pool of thousands is reset whole): one fill over the slots
-    * (counters, availability word and padding alike: val_stride is the
-    * slot), after whatever earlier work wrote them and before whatever uses
-    * them next. */
-   MALI_PER_ARCH(cmd_query_fence)(cmd, true);
-   MALI_PER_ARCH(cmd_fill_addr)(cmd, mali_query_val_va(pool, firstQuery),
-                                (uint64_t)queryCount * pool->val_stride, 0);
    MALI_PER_ARCH(cmd_query_fence)(cmd, false);
 }
 

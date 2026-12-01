@@ -101,8 +101,12 @@ MALI_PER_ARCH(cmd_render_begin)(struct mali_cmd_buffer *cmd, const struct mali_r
     * batch, so a full batch closes before the pass starts. */
    if (cmd->jm.open) {
       const struct mali_jm_batch *b = &cmd->jm.cur;
+      /* On v9, batches of large point-list passes exhausted a 256 MiB
+       * heap slot when the estimate reached 144 MiB. Leave more space
+       * for the next pass's vertex packets and polygon lists. */
+      const uint64_t heap_budget = MALI_JM_HEAP_SLOT_SIZE / (PAN_ARCH == 9 ? 4 : 2);
       if (b->passes >= MALI_JM_BATCH_MAX_PASSES || b->vtc.jobs >= MALI_JM_BATCH_MAX_JOBS ||
-          b->est_heap_bytes >= MALI_JM_HEAP_SLOT_SIZE / 2)
+          b->est_heap_bytes >= heap_budget)
          mali_jm_cmd_batch_close(cmd);
    }
 

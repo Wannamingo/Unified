@@ -68,7 +68,7 @@ external_memory(const VkImageCreateInfo *info)
  * raw compute copy. panvk makes the same choices (panvk_image_can_use_mod,
  * pan_mod_afbc_test_props).
  *
- * v9 and v11. On a G57 at 2x upscaling, uncompressed render targets made
+ * v9, v10 and v11. On a G57 at 2x upscaling, uncompressed render targets made
  * fragment-bound dumps 20-25 % slower than with AFBC.
  *
  * v7 has narrower rules of its own, colour attachments only
@@ -206,16 +206,20 @@ v7_can_use_afbc(const struct mali_image *image, const enum pipe_format *formats,
  * - 16x16 u-interleaved otherwise.
  */
 static uint64_t
-choose_modifier(const struct mali_image *image, const enum pipe_format *formats, unsigned arch,
+choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
+                const struct mali_physical_device *pdev,
                 const VkImageCreateInfo *info)
 {
+   unsigned arch = pdev->arch;
    /* A scanout buffer (a VK_KHR_display swapchain image): the kernel and
     * the GPU have to agree on the layout, and only linear (or a DRM
     * modifier the display's plane lists) qualifies. */
    if (image->wsi_scanout || image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
        mali_format_is_ycbcr(image->vk.format))
       return DRM_FORMAT_MOD_LINEAR;
-   if (!(image->vk.external_handle_types & MALI_EXTERNAL_FD_TYPES) &&
+   /* The G31 faults on AFBC render targets. */
+   if ((pdev->props.product_id & 0xf00f) != 0x7003 &&
+       !(image->vk.external_handle_types & MALI_EXTERNAL_FD_TYPES) &&
        (arch == 7 ? v7_can_use_afbc(image, formats, info)
                   : can_use_afbc(image, formats, arch, info)))
       return mali_afbc_can_ytr(formats[0]) ? MALI_MOD_AFBC_YTR : MALI_MOD_AFBC;
@@ -322,13 +326,13 @@ image_init_layout(struct mali_device *dev, struct mali_image *image,
    const bool drm = pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
    const bool yuv = mali_format_is_ycbcr(image->vk.format);
    const bool external_yuv = yuv && image->android_external_format && image->ahb &&
-                             mali_ycbcr_external_enabled(pdev->arch);
+                             mali_ycbcr_external_enabled(pdev);
    if (yuv &&
-       (!mali_ycbcr_enabled(pdev->arch) || fd || drm || (image->ahb && !external_yuv) || wsi_scanout ||
+       (!mali_ycbcr_enabled(pdev) || fd || drm || (image->ahb && !external_yuv) || wsi_scanout ||
         pCreateInfo->imageType != VK_IMAGE_TYPE_2D || pCreateInfo->mipLevels != 1 ||
         pCreateInfo->arrayLayers != 1 || pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
         (pCreateInfo->usage & ~MALI_YCBCR_IMAGE_USAGES) ||
-        ((pCreateInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) && !mali_host_copy_enabled(pdev->arch)) ||
+        ((pCreateInfo->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) && !mali_host_copy_enabled(pdev)) ||
         (pCreateInfo->flags & ~MALI_YCBCR_IMAGE_FLAGS)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    if ((fd || drm) && (pCreateInfo->imageType != VK_IMAGE_TYPE_2D || pCreateInfo->extent.depth != 1 ||
@@ -371,7 +375,7 @@ image_init_layout(struct mali_device *dev, struct mali_image *image,
          result = VK_ERROR_FORMAT_NOT_SUPPORTED; goto fail;
       }
    }
-   if (image->ahb && (!mali_android_buffer_available() ||
+   if (image->ahb && (!mali_android_ahb_images_available() ||
        pCreateInfo->extent.depth != 1 ||
        (pCreateInfo->flags & ~MALI_AHB_IMAGE_CREATE_FLAGS) ||
        pCreateInfo->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
@@ -379,7 +383,7 @@ image_init_layout(struct mali_device *dev, struct mali_image *image,
        external->handleTypes != VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID ||
        pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
        pCreateInfo->mipLevels != 1 || !pCreateInfo->arrayLayers ||
-       pCreateInfo->arrayLayers > (mali_api14_lab_arch(pdev->arch) ?
+       pCreateInfo->arrayLayers > (!external_yuv && mali_ahb_array_arch(pdev->arch) ?
           pdev->vk.properties.maxImageArrayLayers : 1) ||
        pCreateInfo->samples != 1 ||
        pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -394,11 +398,11 @@ image_init_layout(struct mali_device *dev, struct mali_image *image,
                          "images of format %d are not supported", image->vk.format);
       goto fail;
    }
-   const unsigned arch = mali_device_physical(dev)->arch;
-   image->vk.drm_format_mod = image->ahb ? DRM_FORMAT_MOD_LINEAR : choose_modifier(image, formats, arch, pCreateInfo);
-   /* No CRC on v7 and v9 yet: the job manager cannot update the seed from the
-    * GPU, and the CPU-side seed it needs is not written yet. */
-   const bool crc = !mali_arch_is_jm(arch) &&
+   const unsigned arch = pdev->arch;
+   image->vk.drm_format_mod = image->ahb ? DRM_FORMAT_MOD_LINEAR :
+      choose_modifier(image, formats, pdev, pCreateInfo);
+   /* Only the v11 command stream updates the CRC seed here. */
+   const bool crc = arch == 11 &&
                     mali_image_wants_crc(pCreateInfo, image->vk.drm_format_mod);
 
    if (mod_explicit && image->plane_count != 1) {
@@ -493,7 +497,7 @@ mali_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    const VkNativeBufferANDROID *nb =
       vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID);
    if (nb) {
-      result = mali_android_bind_native_buffer(dev, image, nb, pAllocator);
+      result = mali_android_bind_native_buffer(dev, image, nb);
       if (result != VK_SUCCESS)
          goto fail;
    }
@@ -516,7 +520,7 @@ mali_DestroyImage(VkDevice _device, VkImage _image, const VkAllocationCallbacks 
    if (!image)
       return;
    if (image->wsi_mem)
-      mali_FreeMemory(_device, mali_device_memory_to_handle(image->wsi_mem), pAllocator);
+      mali_FreeMemory(_device, mali_device_memory_to_handle(image->wsi_mem), NULL);
    vk_image_destroy(&dev->vk, pAllocator, &image->vk);
 }
 
@@ -678,7 +682,7 @@ mali_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
              pBindInfos[i].memoryOffset != 0)
             r = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          else
-            r = mali_android_image_layout(image, &mem->android_layout);
+            r = mali_android_image_layout(mali_device_physical(dev), image, &mem->android_layout);
          if (r != VK_SUCCESS) {
             if (status) *status->pResult = r;
             result = r; continue;
@@ -713,7 +717,7 @@ mali_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
          const VkNativeBufferANDROID *nb =
             vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
          if (nb)
-            r = mali_android_bind_native_buffer(dev, image, nb, NULL);
+            r = mali_android_bind_native_buffer(dev, image, nb);
          else
 #endif
             r = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,

@@ -36,11 +36,18 @@
 #include "vulkan/vulkan_android.h"
 
 bool
-mali_ycbcr_enabled(uint32_t arch)
+mali_ycbcr_enabled(const struct mali_physical_device *pdev)
 {
+   const uint32_t arch = pdev->arch;
    const bool supported = arch == 11 ||
       (UNIFIED_API13_LAB && UNIFIED_VALIDATION_LAB && (arch == 7 || arch == 9));
-   return supported && debug_get_bool_option("UNIFIED_YUV", mali_api14_lab_arch(arch));
+   return supported && debug_get_bool_option("UNIFIED_YUV", mali_api14_profile_enabled(pdev));
+}
+
+bool
+mali_ycbcr_external_enabled(const struct mali_physical_device *pdev)
+{
+   return pdev->arch == 11 && mali_ycbcr_enabled(pdev);
 }
 
 unsigned
@@ -84,7 +91,7 @@ mali_format_image_features(const struct mali_physical_device *pdev, VkFormat for
    if (format == VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16)
       return 0;
    if (mali_format_is_ycbcr(format)) {
-      if (!mali_ycbcr_enabled(pdev->arch))
+      if (!mali_ycbcr_enabled(pdev))
          return 0;
       return VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
              VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
@@ -117,7 +124,7 @@ static bool
 host_copy_format(const struct mali_physical_device *pdev, VkFormat format,
                  VkFormatFeatureFlags features)
 {
-   return mali_host_copy_enabled(pdev->arch) &&
+   return mali_host_copy_enabled(pdev) &&
           (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
           !vk_format_is_depth_or_stencil(format) &&
           (vk_format_get_plane_count(format) == 1 || mali_format_is_ycbcr(format));
@@ -306,15 +313,18 @@ image_format_properties(const struct mali_physical_device *pdev,
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
-   /* Exercise D24 independently before enabling it for normal clients.
-    * Imported and linear images keep their existing single-sample path. */
+   /* Enable 4x D24 for the validated Mali-G52, Mali-G57 and Mali-G615 models.
+    * Keep the override available on other architectures. */
    const bool d24 = info->format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
                     info->format == VK_FORMAT_D24_UNORM_S8_UINT;
-   const bool test_d24 = d24 && UNIFIED_VALIDATION_LAB &&
-                         debug_get_bool_option("UNIFIED_D24_MSAA", false);
+   const uint32_t product = pdev->props.product_id & 0xf00f;
+   const bool d24_msaa_default = product == 0x7002 || product == 0x9001 ||
+                                 product == 0x9003 || product == 0xb003;
+   const bool d24_msaa = d24 && UNIFIED_VALIDATION_LAB &&
+                         debug_get_bool_option("UNIFIED_D24_MSAA", d24_msaa_default);
    const bool ds_msaa_candidate = info->format == VK_FORMAT_D16_UNORM ||
       info->format == VK_FORMAT_D32_SFLOAT || info->format == VK_FORMAT_S8_UINT ||
-      info->format == VK_FORMAT_D32_SFLOAT_S8_UINT || test_d24;
+      info->format == VK_FORMAT_D32_SFLOAT_S8_UINT || d24_msaa;
    /* Multisampling: optimal 2D attachments, not cube, not storage. */
    VkSampleCountFlags samples = VK_SAMPLE_COUNT_1_BIT;
    if (info->tiling == VK_IMAGE_TILING_OPTIMAL && info->type == VK_IMAGE_TYPE_2D &&
@@ -326,7 +336,7 @@ image_format_properties(const struct mali_physical_device *pdev,
       enum pipe_format planes[MALI_IMAGE_MAX_PLANES];
       mali_format_planes(info->format, planes);
       samples = mali_physical_device_sample_counts(pdev, util_format_get_blocksize(planes[0]));
-      if (test_d24)
+      if (d24_msaa)
          samples &= VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
    }
 
@@ -398,7 +408,8 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    /* Preserve the loader's usage-only queries, including mutable formats.
     * A format which lacks typed AHB import still has a valid native usage
     * query; report no public import/export features rather than breaking it. */
-   const bool ahb_importable = ahb && fd_exportable && mali_android_hal_format(pInfo->format);
+   const bool ahb_importable = ahb && mali_android_ahb_images_available() &&
+                               mali_android_hal_format(pInfo->format);
    uint64_t ahb_usage = 0;
    VkResult result;
    if (ahb) {
@@ -425,7 +436,7 @@ mali_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
    if (ahb || fd || pInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
       VkImageFormatProperties *p = &pProps->imageFormatProperties;
       p->maxMipLevels = 1;
-      if (!ahb_importable || !mali_api14_lab_arch(pdev->arch))
+      if (!ahb_importable || !mali_ahb_array_arch(pdev->arch))
          p->maxArrayLayers = 1;
       p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }

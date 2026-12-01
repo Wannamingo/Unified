@@ -657,15 +657,6 @@ MALI_PER_ARCH(CmdCopyImageToBuffer2)(VkCommandBuffer commandBuffer, const VkCopy
       const uint32_t w = DIV_ROUND_UP(r->imageExtent.width, s.block_w);
       const uint32_t h = DIV_ROUND_UP(r->imageExtent.height, s.block_h);
       const uint32_t layers = subresource_layers(&img->vk, &r->imageSubresource, &r->imageExtent);
-#if PAN_ARCH < 9
-      /* The buffer memory written, up to the end of the last row, for the
-       * v7 indexed draws (mali_v7_note_buffer_write). */
-      if (w && h && layers)
-         mali_v7_note_buffer_write(cmd, d.base,
-                                   (uint64_t)(layers - 1) * d.layer_stride +
-                                      (uint64_t)(h - 1) * d.row_stride +
-                                      (uint64_t)w * d.block_bytes);
-#endif
       if (mali_image_is_afbc(img))
          copy_from_afbc(cmd, img, aspect_plane(img, r->imageSubresource.aspectMask),
                         r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer,
@@ -1184,6 +1175,10 @@ MALI_PER_ARCH(cmd_resolve_region)(struct mali_cmd_buffer *cmd,
 {
    const unsigned layers = vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
    const unsigned sl = region->srcSubresource.mipLevel, dl = region->dstSubresource.mipLevel;
+   /* Explicit resolves use dstOffset.z for 3D images. Framebuffer resolves
+    * supply the view's first slice in baseArrayLayer with a zero offset. */
+   const unsigned dst_layer = region->dstSubresource.baseArrayLayer +
+      (dst->vk.image_type == VK_IMAGE_TYPE_3D ? region->dstOffset.z : 0);
    const VkImageAspectFlags aspect = region->srcSubresource.aspectMask;
    const bool zs = aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
    const unsigned sp = aspect_plane(src, region->srcSubresource.aspectMask);
@@ -1211,7 +1206,7 @@ MALI_PER_ARCH(cmd_resolve_region)(struct mali_cmd_buffer *cmd,
    if (!MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, src, sp, src_format, sl,
        region->srcSubresource.baseArrayLayer, layers, tex[0]) ||
        !MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, dst, dp, format, dl,
-       region->dstSubresource.baseArrayLayer, layers, tex[1])) {
+       dst_layer, layers, tex[1])) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
@@ -1227,7 +1222,7 @@ MALI_PER_ARCH(cmd_resolve_region)(struct mali_cmd_buffer *cmd,
       .layer_count = layers, .samples = 1, .rt_count = 1, .blit = &blit,
    };
    desc.rt[0] = (struct mali_fb_target) {
-      .image = dst, .plane = dp, .level = dl, .layer = region->dstSubresource.baseArrayLayer,
+      .image = dst, .plane = dp, .level = dl, .layer = dst_layer,
       .format = format, .load = MALI_ATT_LOAD_DONT_CARE, .store = true, .always_write = true,
    };
    if (zs) {

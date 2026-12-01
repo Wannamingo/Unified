@@ -1,0 +1,488 @@
+diff --git a/src/compiler/nir/nir_gather_info.c b/src/compiler/nir/nir_gather_info.c
+index 270fdc0..5e975a7 100644
+--- a/src/compiler/nir/nir_gather_info.c
++++ b/src/compiler/nir/nir_gather_info.c
+@@ -588,7 +588,11 @@ gather_intrinsic_info(nir_intrinsic_instr *instr, nir_shader *shader)
+          if (instr->intrinsic == nir_intrinsic_load_per_primitive_input)
+             shader->info.per_primitive_inputs |= slot_mask;
+          shader->info.inputs_read_16bit |= slot_mask_16bit;
+-         if (!nir_src_is_const(*nir_get_io_offset_src(instr))) {
++         /* Mali attribute pulls carry a descriptor handle, not an IO offset.
++          * Software VS lowering can reach gather_info with these intrinsics. */
++         nir_src *offset = instr->intrinsic == nir_intrinsic_load_attr_pan ?
++            &instr->src[2] : nir_get_io_offset_src(instr);
++         if (!nir_src_is_const(*offset)) {
+             shader->info.inputs_read_indirectly |= slot_mask;
+             shader->info.inputs_read_indirectly_16bit |= slot_mask_16bit;
+          }
+diff --git a/src/compiler/spirv/vtn_bindgen2.c b/src/compiler/spirv/vtn_bindgen2.c
+index 4d46f9a..9841d6d 100644
+--- a/src/compiler/spirv/vtn_bindgen2.c
++++ b/src/compiler/spirv/vtn_bindgen2.c
+@@ -227,15 +227,8 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
+                nir_var_mem_global,
+             nir_address_format_62bit_generic);
+ 
+-   /* Try to optimize scratch access, since LLVM loooves its scratch. If this
+-    * makes progress, we need to lower the results.
+-    */
+-   bool scratch_lowered = false;
+-   NIR_PASS(scratch_lowered, nir, nir_lower_scratch_to_var);
+-   if (scratch_lowered) {
+-      NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+-               nir_var_function_temp, ~0);
+-   }
++   /* Keep scratch for the reference tessellator's large private arrays.
++    * Expanding those indirect accesses to branch trees exhausts memory. */
+ 
+    /* Prune derefs/variables late, since scratch lowering leaves dead
+     * derefs/variables and there's no point rerunning these passes.
+@@ -374,6 +367,21 @@ main(int argc, char **argv)
+       print_signature(fp_c, libfunc);
+       fprintf(fp_c, "\n{\n");
+ 
++      bool uses_scratch = false;
++      nir_foreach_block(block, libfunc->impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++            uses_scratch |= op == nir_intrinsic_load_scratch ||
++                            op == nir_intrinsic_store_scratch ||
++                            op == nir_intrinsic_load_scratch_base_ptr;
++         }
++      }
++      if (uses_scratch)
++         fprintf(fp_c, "   b->shader->scratch_size = MAX2(b->shader->scratch_size, %u);\n",
++                 nir->scratch_size);
++
+       struct blob blob;
+       blob_init(&blob);
+       nir_serialize_function(&blob, libfunc);
+diff --git a/src/compiler/spirv/vtn_variables.c b/src/compiler/spirv/vtn_variables.c
+index d9c8202..21072c2 100644
+--- a/src/compiler/spirv/vtn_variables.c
++++ b/src/compiler/spirv/vtn_variables.c
+@@ -2211,6 +2211,20 @@ vtn_create_variable(struct vtn_builder *b, struct vtn_value *val,
+    val->pointer->var = var;
+    val->pointer->access = var->type->access;
+ 
++#ifdef __ANDROID__
++   /* Some Winlator wrappers strip DXVK's ClipDistance decoration while
++    * leaving the unused standalone six-plane output in the entry point.
++    * Track an unassigned location for that shape, so it cannot be
++    * mistaken for gl_Position. Valid Location/BuiltIn still wins. */
++   const bool possible_detached_clip_output =
++      b->options->environment == NIR_SPIRV_VULKAN &&
++      b->shader->info.stage == MESA_SHADER_VERTEX &&
++      var->mode == vtn_variable_mode_output && !val->name &&
++      glsl_type_is_array(var->type->type) &&
++      glsl_array_size(var->type->type) == 6 &&
++      glsl_type_is_scalar(glsl_get_array_element(var->type->type)) &&
++      glsl_get_base_type(glsl_get_array_element(var->type->type)) == GLSL_TYPE_FLOAT;
++#endif
+    switch (var->mode) {
+    case vtn_variable_mode_function:
+    case vtn_variable_mode_private:
+@@ -2278,6 +2292,10 @@ vtn_create_variable(struct vtn_builder *b, struct vtn_value *val,
+       nir_variable_set_name(b->shader, var->var, val->name);
+       var->var->type = vtn_type_get_nir_type(b, var->type, var->mode);
+       var->var->data.mode = nir_mode;
++#ifdef __ANDROID__
++      if (possible_detached_clip_output)
++         var->var->data.location = -1;
++#endif
+ 
+       /* In order to know whether or not we're a per-vertex inout, we need
+        * the patch qualifier.  This means walking the variable decorations
+@@ -2463,6 +2481,17 @@ vtn_create_variable(struct vtn_builder *b, struct vtn_value *val,
+    vtn_foreach_decoration(b, val, var_decoration_cb, var);
+    vtn_foreach_decoration(b, val, ptr_decoration_cb, val->pointer);
+ 
++#ifdef __ANDROID__
++   if (possible_detached_clip_output && var->var->data.location < 0) {
++      /* The wrapper has already disabled this interface output. Keep any
++       * accesses to it private and let the existing NIR passes remove
++       * dead writes. A decorated clipping output keeps its normal path. */
++      var->var->data.mode = nir_var_shader_temp;
++      var->mode = vtn_variable_mode_private;
++      val->pointer->mode = vtn_variable_mode_private;
++   }
++#endif
++
+    /* Propagate access flags from the OpVariable decorations. */
+    val->pointer->access |= var->access;
+ 
+diff --git a/src/panfrost/compiler/bifrost/bi_quirks.h b/src/panfrost/compiler/bifrost/bi_quirks.h
+index 2d0bbc3..24acc8a 100644
+--- a/src/panfrost/compiler/bifrost/bi_quirks.h
++++ b/src/panfrost/compiler/bifrost/bi_quirks.h
+@@ -7,6 +7,7 @@
+ #define __BI_QUIRKS_H
+ 
+ #include "panfrost/model/pan_model.h"
++#include "panfrost/compiler/pan_compiler.h"
+ 
+ /* Model-specific quirks requiring compiler workarounds/etc. Quirks
+  * may be errata requiring a workaround, or features. We're trying to be
+@@ -49,4 +50,16 @@ bifrost_get_quirks(unsigned arch, const struct pan_model *model)
+    return quirks;
+ }
+ 
++/* The subgroup size of a Bifrost GPU: its warp width. The GPUs before 7.2
++ * (Mali-G31 and G51 at 7.0) run 4-wide warps, not pan_subgroup_size's 8:
++ * on a G31 the lane ID counts 0..3 in every group of 4 invocations. They
++ * are the BIFROST_LIMITED_CLPER GPUs, whose CLPER is fixed at subgroup4. */
++static inline unsigned
++bifrost_subgroup_size(unsigned arch, const struct pan_model *model)
++{
++   if (arch < 9 && (bifrost_get_quirks(arch, model) & BIFROST_LIMITED_CLPER))
++      return 4;
++   return pan_subgroup_size(arch);
++}
++
+ #endif
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 900b1d5..dd2063b 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -376,6 +376,22 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+          }
+       }
+ 
++      /* Bifrost (v7): LD_VAR must not write its staging registers over its
++       * own sources. A sample-mode load whose result took the register of
++       * its sample index read the wrong varying (CTS
++       * multisample_interpolation.nonuniform_interpolant_indexing.sample,
++       * Mali-G31).
++       */
++      if (arch < 9 && (ins->op == BI_OPCODE_LD_VAR || ins->op == BI_OPCODE_LD_VAR_IMM)) {
++         bi_foreach_dest(ins, d) {
++            bi_foreach_ssa_src(ins, s) {
++               lcra_add_node_interference(l, ins->dest[d].value, bi_writemask(ins, d),
++                                          ins->src[s].value,
++                                          BITFIELD_MASK(bi_count_read_registers(ins, s)) << ins->src[s].offset);
++            }
++         }
++      }
++
+       /* MMUL must not write its result into a multiply operand, but the
+        * accumulator (src2) may be reused.
+        */
+diff --git a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+index fc5637a..160f6ab 100644
+--- a/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
++++ b/src/panfrost/compiler/bifrost/bifrost/bi_schedule.c
+@@ -1061,6 +1061,19 @@ bi_instr_ftz(bi_context *ctx, bi_instr *I)
+        I->ftz)
+       return BI_FTZ_STATE_ENABLE;
+ 
++   unsigned execution_mode = ctx->nir->info.float_controls_execution_mode;
++
++   /* The f16<->f32 conversions flush (or keep) the denormals of their fp16
++    * side, so they follow the fp16 mode. They are not is_float ops. */
++   if (I->op == BI_OPCODE_F16_TO_F32 || I->op == BI_OPCODE_V2F32_TO_V2F16) {
++      if (nir_is_denorm_flush_to_zero(execution_mode, 16))
++         return BI_FTZ_STATE_ENABLE;
++      else if (nir_is_denorm_preserve(execution_mode, 16))
++         return BI_FTZ_STATE_DISABLE;
++      else
++         return BI_FTZ_STATE_NONE;
++   }
++
+    struct bi_op_props props = bi_opcode_props[I->op];
+    if (!props.is_float)
+       return BI_FTZ_STATE_NONE;
+@@ -1074,7 +1087,6 @@ bi_instr_ftz(bi_context *ctx, bi_instr *I)
+    else
+       return BI_FTZ_STATE_NONE;
+ 
+-   unsigned execution_mode = ctx->nir->info.float_controls_execution_mode;
+    if (nir_is_denorm_flush_to_zero(execution_mode, bitsize))
+       return BI_FTZ_STATE_ENABLE;
+    else if (nir_is_denorm_preserve(execution_mode, bitsize))
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 1ebd9ef..6ee6cc5 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -1985,6 +1985,20 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+    case nir_intrinsic_ballot:
+    case nir_intrinsic_ballot_relaxed: {
+       assert(instr->src[0].ssa->bit_size == 32);
++      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
++         /* No WMASK before 7.2 (a G31 faults with INSTR_INVALID_ENC on
++          * it): gather the 4-wide warp's bits with the old CLPER, whose
++          * inactive lanes read as zero. */
++         bi_index bit = bi_lshift_and_i32(b, bi_src_index(&instr->src[0]),
++                                          bi_imm_u32(1), bi_imm_u8(0));
++         bi_index acc = bi_clper_old_i32(b, bit, bi_imm_u8(0));
++         for (unsigned lane = 1; lane < 4; lane++) {
++            bi_index v = bi_clper_old_i32(b, bit, bi_imm_u8(lane));
++            acc = bi_lshift_or_i32(b, v, acc, bi_imm_u8(lane));
++         }
++         bi_mov_i32_to(b, dst, acc);
++         break;
++      }
+       enum bi_subgroup subgroup =
+          bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
+       bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
+@@ -1993,6 +2007,13 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+ 
+    case nir_intrinsic_read_invocation: {
+       assert(instr->src[0].ssa->bit_size <= 32);
++      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
++         /* The old CLPER: subgroup4, inactive lanes zero, no lane op. */
++         bi_mov_i32_to(b, dst,
++                       bi_clper_old_i32(b, bi_src_index(&instr->src[0]),
++                                        bi_byte(bi_src_index(&instr->src[1]), 0)));
++         break;
++      }
+       enum bi_inactive_result inactive_result = BI_INACTIVE_RESULT_ZERO;
+       enum bi_lane_op lane_op = BI_LANE_OP_NONE;
+       enum bi_subgroup subgroup =
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index b4a42f2..f8d00c3 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -14,6 +14,7 @@
+ #include "panfrost/model/pan_model.h"
+ #include "valhall/valhall.h"
+ #include "bi_debug.h"
++#include "bi_quirks.h"
+ #include "bifrost_compile.h"
+ #include "bifrost_nir.h"
+ #include "compiler.h"
+@@ -443,7 +444,8 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned arch)
+ static bool
+ bi_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+-   unsigned int arch = *(unsigned *)data;
++   /* The subgroup size (bifrost_subgroup_size), not the arch. */
++   const unsigned subgroup_size = *(unsigned *)data;
+ 
+    b->cursor = nir_before_instr(&intr->instr);
+ 
+@@ -475,16 +477,15 @@ bi_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+        * nir_udiv_imm with a power of two divisor, which pan_subgroup_size is,
+        * will construct a right shift instead of an udiv.
+        */
+-      val = nir_udiv_imm(b, flat_local_id, pan_subgroup_size(arch));
++      val = nir_udiv_imm(b, flat_local_id, subgroup_size);
+       break;
+    }
+ 
+    case nir_intrinsic_load_subgroup_size:
+-      val = nir_imm_int(b, pan_subgroup_size(arch));
++      val = nir_imm_int(b, subgroup_size);
+       break;
+ 
+    case nir_intrinsic_load_num_subgroups: {
+-      uint32_t subgroup_size = pan_subgroup_size(arch);
+       assert(!b->shader->info.workgroup_size_variable);
+       uint32_t workgroup_size =
+          b->shader->info.workgroup_size[0] *
+@@ -1008,8 +1009,9 @@ bifrost_postprocess_nir(nir_shader *nir,
+     * we can implement reductions and scans on f16vec2 values without splitting
+     * to scalar first.
+     */
++   const unsigned subgroup_size = bifrost_subgroup_size(gpu_arch, inputs->model);
+    const nir_lower_subgroups_options lower_subgroup_opts = {
+-      .subgroup_size = pan_subgroup_size(gpu_arch),
++      .subgroup_size = subgroup_size,
+       .ballot_bit_size = 32,
+       .ballot_components = 1,
+       .lower_to_scalar = true,
+@@ -1040,7 +1042,7 @@ bifrost_postprocess_nir(nir_shader *nir,
+       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+ 
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, bi_lower_subgroups,
+-            nir_metadata_control_flow, (void *) &gpu_arch);
++            nir_metadata_control_flow, (void *) &subgroup_size);
+ 
+    /* Lower constant idiv before we lower 64-bit integers */
+    NIR_PASS(_, nir, nir_opt_idiv_const, 8);
+diff --git a/src/panfrost/compiler/kraid/compile.rs b/src/panfrost/compiler/kraid/compile.rs
+index 8f00f6d..13776bc 100644
+--- a/src/panfrost/compiler/kraid/compile.rs
++++ b/src/panfrost/compiler/kraid/compile.rs
+@@ -276,6 +276,12 @@ pub extern "C" fn kraid_compile_nir(
+     }
+ 
+     let mut s = Shader::from_nir(model.as_ref(), nir, inputs);
++    // IDVS varying shading can start with a partially populated warp.
++    // Select conservative branching for loops so inactive lanes cannot keep
++    // the loop running after the vertices in that warp have exited it.
++    s.info.conservative_branches = matches!(model.arch(), 9 | 11)
++        && idvs == KRAID_IDVS_VARYING
++        && (0..s.blocks.len()).any(|bi| s.blocks.is_loop_header(bi));
+     s.run_pass("after translation from NIR", |_| {});
+ 
+     pass!(s.remat_constants());
+diff --git a/src/panfrost/compiler/kraid/encode_v9.rs b/src/panfrost/compiler/kraid/encode_v9.rs
+index 6a40905..b2d1413 100644
+--- a/src/panfrost/compiler/kraid/encode_v9.rs
++++ b/src/panfrost/compiler/kraid/encode_v9.rs
+@@ -125,6 +125,7 @@ struct V9Encoder<'a> {
+     ip: i64,
+     instr: &'a Instr,
+     arch: u8,
++    conservative_branches: bool,
+     labels: &'a FxHashMap<Label, i64>,
+ }
+ 
+@@ -785,7 +786,7 @@ impl V9Instr for OpBranch {
+                 BranchCombineOp::And => BranchCombineM::And,
+                 BranchCombineOp::LowBits => BranchCombineM::Lowbits,
+             },
+-            conservative: false.into(),
++            conservative: e.conservative_branches.into(),
+             offset: e.get_pc_rel_offset(&self.label),
+         })
+     }
+@@ -4222,12 +4223,14 @@ fn encode_instr(
+     ip: i64,
+     instr: &Instr,
+     arch: u8,
++    conservative_branches: bool,
+     labels: &FxHashMap<Label, i64>,
+ ) -> [u32; 2] {
+     let e = V9Encoder {
+         ip,
+         instr,
+         arch,
++        conservative_branches,
+         labels,
+     };
+     v9_op_match!(&instr.op, |op| op.encode(e))
+@@ -4252,7 +4255,13 @@ pub fn encode_v9(s: &Shader<'_>, arch: u8) -> Vec<u32> {
+     let mut ip = 0_i64;
+     for b in &s.blocks {
+         for i in &b.instrs {
+-            enc.extend(encode_instr(ip, i, arch, &labels));
++            enc.extend(encode_instr(
++                ip,
++                i,
++                arch,
++                s.info.conservative_branches,
++                &labels,
++            ));
+             ip += INSTR_SIZE;
+         }
+     }
+diff --git a/src/panfrost/compiler/kraid/ir.rs b/src/panfrost/compiler/kraid/ir.rs
+index 3058f43..262d9f7 100644
+--- a/src/panfrost/compiler/kraid/ir.rs
++++ b/src/panfrost/compiler/kraid/ir.rs
+@@ -2198,6 +2198,9 @@ pub struct ShaderInfo {
+     /// Is this a blend shader?
+     pub is_blend: bool,
+ 
++    /// Whether branches must preserve the v11 varying warp's active lanes.
++    pub conservative_branches: bool,
++
+     /// Src swizzles must always be legal (set after legalize_src_swizzles)
+     pub src_swizzles_legal: bool,
+ }
+diff --git a/src/panfrost/compiler/pan_nir_lower_tex.c b/src/panfrost/compiler/pan_nir_lower_tex.c
+index 4b9700c..d158666 100644
+--- a/src/panfrost/compiler/pan_nir_lower_tex.c
++++ b/src/panfrost/compiler/pan_nir_lower_tex.c
+@@ -639,6 +639,12 @@ static bool
+ bi_lower_lod(nir_builder *b, nir_tex_instr *tex, unsigned arch)
+ {
+    b->cursor = nir_before_instr(&tex->instr);
++   nir_def *mipmap_mode = NULL;
++   const int mode_idx = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
++   if (mode_idx >= 0) {
++      mipmap_mode = tex->src[mode_idx].src.ssa;
++      nir_tex_instr_remove_src(tex, mode_idx);
++   }
+    struct tex_srcs srcs = steal_tex_srcs(b, tex, arch);
+ 
+    struct bifrost_texture_operation desc = {
+@@ -670,8 +676,16 @@ bi_lower_lod(nir_builder *b, nir_tex_instr *tex, unsigned arch)
+       nir_def *lod = nir_i2f32(b, lod_i16);
+ 
+       lod = nir_fdiv_imm(b, lod, 256.0);
+-      if (i == 0)
+-         lod = nir_fround_even(b, lod);
++      if (i == 0) {
++         nir_def *nearest = nir_fround_even(b, lod);
++         if (mipmap_mode) {
++            lod = nir_bcsel(b, nir_feq_imm(b, mipmap_mode, 0.0f), nearest, lod);
++            lod = nir_bcsel(b, nir_feq_imm(b, mipmap_mode, 1.0f),
++                           nir_imm_float(b, 0.0f), lod);
++         } else {
++            lod = nearest;
++         }
++      }
+ 
+       comps[i] = lod;
+    }
+diff --git a/src/panfrost/lib/pan_format.c b/src/panfrost/lib/pan_format.c
+index f7aaa8c..5310559 100644
+--- a/src/panfrost/lib/pan_format.c
++++ b/src/panfrost/lib/pan_format.c
+@@ -334,6 +334,9 @@ const struct pan_format GENX(pan_pipe_format)[PIPE_FORMAT_COUNT] = {
+    FMT(B5G5R5X1_UNORM,          RGB5_A1_UNORM,   BGR1, L, VT__IB),
+    FMT(R5G5B5A1_UNORM,          RGB5_A1_UNORM,   RGBA, L, VTR_IB),
+    FMT(B5G5R5A1_UNORM,          RGB5_A1_UNORM,   BGRA, L, VTR_IB),
++   /* A in bit zero. This is a different texture encoding from RGB5_A1. */
++   FMT(A1B5G5R5_UNORM,          A1_BGR5_UNORM,   RGBA, L, _T____),
++   FMT(A1R5G5B5_UNORM,          A1_BGR5_UNORM,   BGRA, L, _T____),
+    FMT(R10G10B10X2_UNORM,       RGB10_A2_UNORM,  RGB1, L, VTR_IB),
+    FMT(B10G10R10X2_UNORM,       RGB10_A2_UNORM,  BGR1, L, VTR_IB),
+    FMT(R10G10B10A2_UNORM,       RGB10_A2_UNORM,  RGBA, L, VTR_IB),
+diff --git a/src/vulkan/runtime/vk_queue.c b/src/vulkan/runtime/vk_queue.c
+index c26ae4e..2588d64 100644
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -466,6 +466,15 @@ vk_queue_submits_merge(struct vk_queue *queue,
+    if (first->is_protected != second->is_protected)
+       return NULL;
+ 
++   /* Keep replays of a command buffer in separate submits. A backend may
++    * need to wait for the first run before restoring its job descriptors. */
++   for (uint32_t i = 0; i < first->command_buffer_count; i++) {
++      for (uint32_t j = 0; j < second->command_buffer_count; j++) {
++         if (first->command_buffers[i] == second->command_buffers[j])
++            return NULL;
++      }
++   }
++
+    struct vk_queue_submit *merged = vk_queue_submit_alloc(queue,
+       first->wait_count + second->wait_count,
+       first->command_buffer_count + second->command_buffer_count,
+diff --git a/src/vulkan/runtime/vk_synchronization.c b/src/vulkan/runtime/vk_synchronization.c
+index ea789a1..28acd71 100644
+--- a/src/vulkan/runtime/vk_synchronization.c
++++ b/src/vulkan/runtime/vk_synchronization.c
+@@ -422,6 +422,13 @@ vk_common_QueueSubmit(
+    STACK_ARRAY(VkCommandBufferSubmitInfo, command_buffers, n_command_buffers);
+    STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphores, n_signal_semaphores);
+ 
++   VkResult result;
++   if (unlikely(!submit_info_2 || !perf_query_submit_info || !wait_semaphores ||
++                !command_buffers || !signal_semaphores)) {
++      result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++      goto finish;
++   }
++
+    n_wait_semaphores = 0;
+    n_command_buffers = 0;
+    n_signal_semaphores = 0;
+@@ -523,11 +530,10 @@ vk_common_QueueSubmit(
+       n_signal_semaphores += pSubmits[s].signalSemaphoreCount;
+    }
+ 
+-   VkResult result = device->dispatch_table.QueueSubmit2(_queue,
+-                                                         submitCount,
+-                                                         submit_info_2,
+-                                                         fence);
++   result = device->dispatch_table.QueueSubmit2(_queue, submitCount,
++                                                submit_info_2, fence);
+ 
++finish:
+    STACK_ARRAY_FINISH(wait_semaphores);
+    STACK_ARRAY_FINISH(command_buffers);
+    STACK_ARRAY_FINISH(signal_semaphores);

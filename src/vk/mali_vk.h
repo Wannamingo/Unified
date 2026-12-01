@@ -60,6 +60,17 @@ mali_api14_lab_arch(uint32_t arch)
    return UNIFIED_API14_LAB && (arch == 7 || arch == 11);
 }
 
+struct mali_physical_device;
+/* Default API 1.4 profile for the device in a validation build. */
+bool mali_api14_profile_enabled(const struct mali_physical_device *pdev);
+
+/* Typed AHB arrays are independent of the selected Vulkan API version. */
+static inline bool
+mali_ahb_array_arch(uint32_t arch)
+{
+   return arch == 9 || mali_api14_lab_arch(arch);
+}
+
 static inline uint32_t
 mali_api_version_for_arch(uint32_t arch)
 {
@@ -157,6 +168,13 @@ VkResult mali_wsi_alloc_scanout(struct mali_physical_device *pdev, VkFormat form
  * built for. */
 bool mali_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size);
 
+/* G31 and G51 implement the quad form of CLPER only. */
+static inline bool
+mali_physical_device_limited_clper(const struct mali_physical_device *pdev)
+{
+   return pdev->arch == 7 && pdev->props.arch_minor < 2;
+}
+
 /* Log sink for the kbase layer: kbase messages go to the Vulkan log. */
 void mali_kbase_log_to_vk(void *user, const char *msg);
 
@@ -250,6 +268,7 @@ struct mali_jm_idraw_rec {
    uint32_t attr_base[MALI_IDRAW_MAX_ATTRIBS];
    uint32_t attr_stride[MALI_IDRAW_MAX_ATTRIBS];
    uint32_t attr_instance_limit[MALI_IDRAW_MAX_ATTRIBS];
+   uint64_t index_limit;    /* v9: number of readable indices from indices */
    /* v7 */
    uint32_t attr_word0[MALI_IDRAW_MAX_ATTRIBS];
    uint64_t minmax;         /* indexed: the smallest and largest index */
@@ -260,7 +279,8 @@ struct mali_jm_idraw_rec {
    uint64_t vary_bufs;      /* the varying Attribute Buffers */
    uint32_t vary_stride[3];
    uint32_t vary_max[3];    /* the most vertices that fit the arena at that stride */
-   uint64_t arena;          /* the varying arena: header, then arena_size bytes */
+   uint64_t arena;          /* base address of the GPU-only varying region */
+   uint64_t arena_header;   /* the cursor shared by all patch jobs in the command buffer */
    uint32_t arena_size;
    uint32_t prim_verts;     /* vertices per primitive: 1, 2 or 3 */
    uint32_t inv1;           /* Invocation word 1 without the Workgroups Z shift */
@@ -273,7 +293,6 @@ struct mali_jm_idraw_arena_hdr {
    uint32_t used;
    uint32_t dropped;
 };
-#define MALI_IDRAW_ARENA_HDR 64
 
 /* Push constants of MALI_META_INDEX_MINMAX: the smallest and largest of a
  * VkDrawIndexedIndirectCommand's indices into result[0] and result[1]
@@ -437,8 +456,8 @@ void mali_event_pool_finish(struct mali_device *dev);
  * The job-manager back half (v7 and v9), as code built once (mali_device.c,
  * mali_physical_device.c) reaches it: device and queue setup
  * (mali_jm_queue.c), command buffers (mali_jm_cmd_buffer.c) and the sync
- * type (mali_sync.c built at v7 and v9). The v11 counterparts are in
- * mali_queue.h and mali_cmd_buffer.h.
+ * type (mali_sync.c built at v7 and v9). The command-stream (v10, v11, v12)
+ * counterparts are in mali_queue.h and below.
  */
 struct vk_command_buffer_ops;
 struct vk_queue_submit;
@@ -452,15 +471,29 @@ MALI_PER_JM_ARCH_DECL(VkResult, queue_submit,
                       (struct vk_queue *vkq, struct vk_queue_submit *submit));
 extern const struct vk_command_buffer_ops mali_v7_cmd_buffer_ops;
 extern const struct vk_command_buffer_ops mali_v9_cmd_buffer_ops;
+extern const struct vk_command_buffer_ops mali_v10_cmd_buffer_ops;
+extern const struct vk_command_buffer_ops mali_v11_cmd_buffer_ops;
+extern const struct vk_command_buffer_ops mali_v12_cmd_buffer_ops;
+void mali_device_set_lost(struct mali_device *dev, const char *fmt, ...)
+   __attribute__((format(printf, 2, 3)));
 extern const struct vk_sync_type mali_v7_sync_type;
 extern const struct vk_sync_type mali_v9_sync_type;
+extern const struct vk_sync_type mali_v10_sync_type;
 extern const struct vk_sync_type mali_v11_sync_type;
+extern const struct vk_sync_type mali_v12_sync_type;
 
 /* Each arch's sync types, binary first and then the timeline semaphore type
  * wrapped around it (mali_sync.c); the physical device picks by arch. */
 const struct vk_sync_type *const *mali_v7_sync_types(void);
 const struct vk_sync_type *const *mali_v9_sync_types(void);
+const struct vk_sync_type *const *mali_v10_sync_types(void);
 const struct vk_sync_type *const *mali_v11_sync_types(void);
+const struct vk_sync_type *const *mali_v12_sync_types(void);
+
+MALI_PER_ARCH_DECL(void, sync_file_log_error,
+                   (struct mali_device *dev, const char *op, int fd, const char *why));
+const struct vk_sync_type *const *mali_v7_sync_types_no_sync_file(void);
+const struct vk_sync_type *const *mali_v9_sync_types_no_sync_file(void);
 
 static inline struct mali_physical_device *
 mali_device_physical(struct mali_device *dev)

@@ -43,18 +43,14 @@ mali_format_is_ycbcr(VkFormat format)
           format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
 }
 
-bool mali_ycbcr_enabled(uint32_t arch);
+bool mali_ycbcr_enabled(const struct mali_physical_device *pdev);
 
 /* External Android YUV has separate Gralloc and cache-coherency requirements. */
-static inline bool
-mali_ycbcr_external_enabled(uint32_t arch)
-{
-   return arch == 11 && mali_ycbcr_enabled(arch);
-}
+bool mali_ycbcr_external_enabled(const struct mali_physical_device *pdev);
 
 #define MALI_HOST_COPY_LAYOUT_COUNT 7
 extern VkImageLayout mali_host_copy_layouts[MALI_HOST_COPY_LAYOUT_COUNT];
-bool mali_host_copy_enabled(uint32_t arch);
+bool mali_host_copy_enabled(const struct mali_physical_device *pdev);
 
 /* log2(16384) + 1: maxImageDimension* is 16384. */
 #define MALI_IMAGE_MAX_LEVELS 15
@@ -213,8 +209,8 @@ struct mali_image {
    uint64_t mem_offset;
    uint64_t base;
 
-   /* A swapchain image's imported gralloc buffer, owned by the image and
-    * freed with it (mali_wsi.c). */
+   /* A swapchain image's private gralloc import. Allocated at device
+    * scope and freed with the image. */
    struct mali_device_memory *wsi_mem;
 
    /* GPU address of plane 0's CRC header once the image is bound and its

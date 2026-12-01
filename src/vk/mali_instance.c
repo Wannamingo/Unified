@@ -91,6 +91,11 @@ mali_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 {
    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
 
+   /* Vulkan loaders handle layers before calling the ICD. Direct
+    * clients can request layers here, but this ICD exposes none. */
+   if (pCreateInfo->enabledLayerCount)
+      return vk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
+
    if (!pAllocator)
       pAllocator = vk_default_allocator();
 

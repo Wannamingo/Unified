@@ -261,6 +261,18 @@ process_event(struct mali_device *dev, const struct kb_jm_event *ev)
                       "the work after it was cancelled",
                       (unsigned long long)ev->udata[0], MALI_JM_UDATA_CMD(u));
       } else {
+         if (ev->event_code == KB_JM_EVENT_OUT_OF_MEMORY && jd->heap.report_waits &&
+             a->heap_slot >= 0 && a->heap_slot < MALI_JM_HEAP_SLOTS_MAX) {
+            const struct mali_kbase_bo *heap = &jd->heap.bo[a->heap_slot];
+            uint64_t pages = 0;
+            const bool queried = mali_kbase_mem_query(jd->kb, heap->gpu_va,
+               KB_MEM_QUERY_COMMIT_SIZE, &pages) == MALI_KBASE_SUCCESS;
+            mesa_logi("Unified: VTC heap OOM submission=%llu batch=%u slot=%d "
+                      "reserved=%llu committed=%llu commit_query=%s estimated=%llu",
+                      (unsigned long long)ev->udata[0], MALI_JM_UDATA_BATCH(u), a->heap_slot,
+                      (unsigned long long)heap->size, (unsigned long long)pages * KB_PAGE_SIZE,
+                      queried ? "ok" : "failed", (unsigned long long)a->est_heap_bytes);
+         }
          char what[VK_MAX_DESCRIPTION_SIZE];
          snprintf(what, sizeof(what), "%s: %s atom %u (submission %llu)",
                   event_code_name(ev->event_code), atom_kind_name(kind), n,
@@ -668,6 +680,7 @@ build_atom(struct mali_device *dev, enum mali_jm_atom_kind kind, uint8_t slot,
    info->in_flight = true;
    info->kind = kind;
    info->slot = slot;
+   info->heap_slot = -1;
    memset(info->cov, 0, sizeof(info->cov));
 
    const mali_jm_ref deps[2] = {dep0, dep1};
@@ -852,7 +865,7 @@ stage_gate(VkPipelineStageFlags2 mask)
 static struct mali_sync *
 to_sync(struct vk_sync *s)
 {
-   assert(s->type == &MALI_PER_ARCH(sync_type) || MALI_PER_ARCH(sync_is_timeline_point)(s));
+   assert(MALI_PER_ARCH(sync_is_binary)(s) || MALI_PER_ARCH(sync_is_timeline_point)(s));
    return container_of(s, struct mali_sync, vk);
 }
 
@@ -1065,6 +1078,11 @@ build_submit(struct mali_device *dev, struct vk_queue_submit *submit, mali_jm_re
                                      NULL, ud, q->last[MALI_JM_SLOT_VTC], req, &result);
             if (!vtc)
                return result;
+            if (jd->heap.report_waits) {
+               struct mali_jm_atom_info *info = &jd->atoms[mali_jm_ref_num(vtc)];
+               info->heap_slot = bt->heap_slot;
+               info->est_heap_bytes = bt->est_heap_bytes;
+            }
             frag_req = 0;
             q->carry &= ~(MALI_JM_REQ_VTC_AFTER_FRAG | MALI_JM_REQ_VTC_AFTER_FRAG_XFER);
          }
@@ -1112,12 +1130,17 @@ build_submit(struct mali_device *dev, struct vk_queue_submit *submit, mali_jm_re
    return VK_SUCCESS;
 }
 
+static bool
+command_buffer_needs_restore(const struct mali_cmd_buffer *cmd)
+{
+   return cmd->jm.resubmit &&
+          util_dynarray_num_elements(&cmd->jm.resets, struct mali_jm_reset) != 0;
+}
+
 /*
- * Command buffers that ran before and may run again (recorded without
- * ONE_TIME_SUBMIT): wait until their last run has completed, which only a
- * SIMULTANEOUS_USE command buffer may not have (one job chain cannot run
- * twice at once, so such submissions run one after the other), then
- * restore the words the GPU wrote (mali_jm_cmd_prepare_submit). With
+ * Wait for an earlier run to finish if it can have changed the job memory,
+ * then restore the GPU-written words. Event-only command buffers build
+ * fresh kernel soft atoms each time and do not require a CPU wait. With
  * dev->lock held; drops it while waiting.
  */
 static VkResult
@@ -1129,7 +1152,7 @@ prepare_command_buffers(struct mali_device *dev, struct vk_queue_submit *submit)
    for (uint32_t c = 0; c < submit->command_buffer_count; c++) {
       struct mali_cmd_buffer *cmd =
          container_of(submit->command_buffers[c], struct mali_cmd_buffer, vk);
-      if (!cmd->jm.resubmit)
+      if (!command_buffer_needs_restore(cmd))
          continue;
       for (uint32_t d = 0; d < c; d++) {
          if (submit->command_buffers[d] == submit->command_buffers[c])
@@ -1281,69 +1304,32 @@ MALI_PER_ARCH(queue_submit)(struct vk_queue *vkq, struct vk_queue_submit *submit
 }
 
 /* ---------------------------------------------------------------------- */
-/* vkQueueSubmit: what the job manager cannot submit, refused up front    */
+/* Reject job-memory reuse within one batch before it reaches the queue. */
 
 /*
- * A command buffer may not appear twice in one submission: one job chain
- * cannot run it twice at once (prepare_command_buffers waits for a command
- * buffer's *earlier submissions*, not for the earlier occurrence in the
- * same one). The check lives here rather than in prepare_command_buffers
- * because with a timeline semaphore type the device runs in Mesa's emulated
- * timeline mode: vkQueueSubmit defers the submission and the queue hands it
- * to MALI_PER_ARCH(queue_submit) on the flush at the end of the same call
- * (vk_queue.c), where an error is fatal and sets the device lost. This one
- * is the application's to see.
+ * A submit cannot run the same writable job chain twice. Detect this
+ * before deferring the submit in the timeline runtime, where a driver
+ * error becomes device loss. The legacy entry point delegates here.
  */
-static VkResult
-check_repeated_command_buffer(struct vk_queue *queue, uint32_t count,
-                              const VkCommandBuffer *command_buffers)
-{
-   for (uint32_t i = 0; i < count; i++) {
-      for (uint32_t j = 0; j < i; j++) {
-         if (command_buffers[i] == command_buffers[j])
-            return vk_errorf(queue, VK_ERROR_FEATURE_NOT_PRESENT,
-                             "a command buffer twice in one submission (SIMULTANEOUS_USE) "
-                             "is not supported on the job manager");
-      }
-   }
-   return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(QueueSubmit)(VkQueue _queue, uint32_t submitCount,
-                           const VkSubmitInfo *pSubmits, VkFence fence)
-{
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-   for (uint32_t i = 0; i < submitCount; i++) {
-      const VkResult result =
-         check_repeated_command_buffer(queue, pSubmits[i].commandBufferCount,
-                                       pSubmits[i].pCommandBuffers);
-      if (result != VK_SUCCESS)
-         return result;
-   }
-   return vk_common_QueueSubmit(_queue, submitCount, pSubmits, fence);
-}
-
 VKAPI_ATTR VkResult VKAPI_CALL
 MALI_PER_ARCH(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
                             const VkSubmitInfo2 *pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(vk_queue, queue, _queue);
-   VkCommandBuffer command_buffers[8];
    for (uint32_t i = 0; i < submitCount; i++) {
+      const VkCommandBufferSubmitInfo *buffers = pSubmits[i].pCommandBufferInfos;
       const uint32_t count = pSubmits[i].commandBufferInfoCount;
-      if (count > ARRAY_SIZE(command_buffers)) {
-         /* The submissions we accept are a handful of buffers; a larger one
-          * goes through unchecked (the check in prepare_command_buffers
-          * still refuses the repeat, as a fatal error). */
-         continue;
+      for (uint32_t c = 1; c < count; c++) {
+         VK_FROM_HANDLE(mali_cmd_buffer, cmd, buffers[c].commandBuffer);
+         if (!command_buffer_needs_restore(cmd))
+            continue;
+         for (uint32_t earlier = 0; earlier < c; earlier++) {
+            if (buffers[earlier].commandBuffer == buffers[c].commandBuffer)
+               return vk_errorf(queue, VK_ERROR_FEATURE_NOT_PRESENT,
+                                "a writable job chain twice in one submission "
+                                "is not supported on the job manager");
+         }
       }
-      for (uint32_t c = 0; c < count; c++)
-         command_buffers[c] = pSubmits[i].pCommandBufferInfos[c].commandBuffer;
-      const VkResult result =
-         check_repeated_command_buffer(queue, count, command_buffers);
-      if (result != VK_SUCCESS)
-         return result;
    }
    return vk_common_QueueSubmit2(_queue, submitCount, pSubmits, fence);
 }
@@ -1372,9 +1358,6 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    mali_kbase_jm_atom_ids_init(&jd->ids);
    jd->free_ids = mali_kbase_jm_atom_ids_free_count(&jd->ids);
    mali_jm_heap_init(jd);
-#if PAN_ARCH < 9
-   list_inithead(&jd->idraw_arenas);
-#endif
 
    dev->jm = jd;
    dev->fe = jd;
@@ -1398,7 +1381,6 @@ MALI_PER_ARCH(device_finish)(struct mali_device *dev)
    mali_jm_heap_finish(jd);
 #if PAN_ARCH < 9
    mali_v7_desc_finish(dev);
-   mali_v7_idraw_arenas_finish(dev);
 #endif
 
    dev->vk.check_status = NULL;

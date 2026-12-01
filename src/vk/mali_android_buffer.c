@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Android 13/14 gralloc4 bridge. The public libnativewindow dependency
+/* Android gralloc4 bridge. The public libnativewindow dependency
  * supplies the system mapper. No handle offsets or vendor fd indices are used.
  * Supports linear RGB, BLOB and opt-in linear YUV AHardwareBuffers.
  *
@@ -66,7 +66,7 @@ static struct {
    void (*acquire)(AHardwareBuffer *);
    void (*release)(AHardwareBuffer *);
    bool ready;
-   bool native_only; /* SDK31 private ANB pilot; public AHB admission unchanged. */
+   bool sdk31;
 } android;
 static util_once_flag android_once = UTIL_ONCE_FLAG_INIT;
 
@@ -79,9 +79,9 @@ android_init(void)
    const int version = atoi(sdk);
    if (version != 31 && version != 33 && version != 34)
       return;
-   /* SDK31 can export the same AIDL mapper ABI; exact symbols below remain
-    * mandatory. Public AHB/FD features stay closed on this new SDK. */
-   android.native_only = version == 31;
+   /* SDK31 can export the same AIDL mapper ABI. Typed RGB AHB images
+    * can use that path with the same strict metadata validation. */
+   android.sdk31 = version == 31;
    android.lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
    if (!android.lib) return;
 #define LOAD(field, name) do { *(void **)(&android.field) = dlsym(android.lib, name); if (!android.field) {mesa_logw("Unified: Android metadata missing %s", name); return;} } while (0)
@@ -125,7 +125,14 @@ static bool android_metadata_available(void)
 
 bool mali_android_buffer_available(void)
 {
-   return android_metadata_available() && !android.native_only;
+   /* SDK31 keeps the legacy BLOB and native-window paths and uses the
+    * mapper only for typed images. */
+   return android_metadata_available() && !android.sdk31;
+}
+
+bool mali_android_ahb_images_available(void)
+{
+   return android_metadata_available();
 }
 
 VkFormat mali_android_vk_format(uint32_t f)
@@ -168,8 +175,7 @@ static bool
 android_yuv_metadata(const struct platform_vector *vector,
                      struct mali_android_buffer *info)
 {
-   if (!debug_get_bool_option("UNIFIED_YUV", false) ||
-       android.native_only || !android.string_compare ||
+   if (android.sdk31 || !android.string_compare ||
        (info->format != 0x23 && info->format != 0x11 && info->format != 0x32315659))
       return false;
    const uintptr_t begin = (uintptr_t)vector->begin, end = (uintptr_t)vector->end;
@@ -241,8 +247,24 @@ mali_android_find_dmabuf_fd(const native_handle_t *handle, uint64_t minimum_size
    return fd;
 }
 
-VkResult mali_android_buffer_info(const native_handle_t *handle,
-                                  struct mali_android_buffer *out)
+static bool
+android_afbc_layout(const struct mali_android_buffer *info, enum pipe_format format,
+                    struct mali_image_plane_layout *layout)
+{
+   const struct mali_image_layout_info li = {
+      .format = format, .modifier = info->modifier,
+      .width = info->width, .height = info->height, .depth = 1,
+      .samples = 1, .levels = 1, .layers = info->layers,
+   };
+   return mali_image_plane_layout_init(&li, 0, layout) &&
+          layout->array_stride == info->layer_stride &&
+          layout->data_size == info->allocation_size;
+}
+
+static VkResult
+android_buffer_info(const struct mali_physical_device *pdev,
+                    const native_handle_t *handle, bool ahb,
+                    struct mali_android_buffer *out)
 {
    if (!android_metadata_available() || !handle || handle->version != sizeof(native_handle_t) ||
        handle->numInts < 0 || handle->numInts > 256 || handle->numFds < 1 || handle->numFds > 4)
@@ -272,7 +294,13 @@ VkResult mali_android_buffer_info(const native_handle_t *handle,
    const bool yuv = info.format == AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420 ||
                     info.format == 0x11 || info.format == 0x32315659;
    if ((!yuv && mali_android_vk_format(info.format) == VK_FORMAT_UNDEFINED) ||
-       android.modifier(android.mapper, handle, &info.modifier) || info.modifier != DRM_FORMAT_MOD_LINEAR)
+       (yuv && (!pdev || !mali_ycbcr_external_enabled(pdev))) ||
+       android.modifier(android.mapper, handle, &info.modifier))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   const bool afbc = ahb && pdev && (pdev->props.product_id & 0xf00f) == 0xb003 &&
+                     info.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM &&
+                     info.modifier == MALI_MOD_AFBC_YTR;
+   if (!afbc && info.modifier != DRM_FORMAT_MOD_LINEAR)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    struct platform_vector planes = {0};
    int err = android.planes(android.mapper, handle, &planes);
@@ -282,7 +310,24 @@ VkResult mali_android_buffer_info(const native_handle_t *handle,
       result = VK_SUCCESS;
    } else if (!err && !yuv && (char *)planes.end - (char *)planes.begin == sizeof(struct platform_plane)) {
       const struct platform_plane *p = planes.begin;
-      if (p->offset >= 0 && p->stride > 0 && p->size > 0 && p->increment > 0 && !(p->increment % 8) &&
+      if (afbc) {
+         /* Gralloc reports the nominal RGBA row pitch and one layer's
+          * size. The tiled AFBC header uses its own pitch. Accept only
+          * when the GPU layout agrees with the exported slice and size. */
+         struct mali_image_plane_layout layout;
+         if (!p->offset && p->stride > 0 && p->size > 0 && p->increment == 32 &&
+             p->width >= (int64_t)width && p->height >= (int64_t)height &&
+             p->hsub == 1 && p->vsub == 1 && (uint64_t)p->stride >= width * 4 &&
+             width <= 16384 && height <= 16384 &&
+             info.allocation_size % layers == 0 &&
+             info.allocation_size / layers == (uint64_t)p->size) {
+            info.layer_stride = p->size;
+            if (android_afbc_layout(&info, PIPE_FORMAT_R8G8B8A8_UNORM, &layout)) {
+               *out = info;
+               result = VK_SUCCESS;
+            }
+         }
+      } else if (p->offset >= 0 && p->stride > 0 && p->size > 0 && p->increment > 0 && !(p->increment % 8) &&
           p->width > 0 && p->height > 0 &&
           (uint64_t)p->width >= width && (uint64_t)p->height >= height &&
           p->hsub == 1 && p->vsub == 1 &&
@@ -315,23 +360,34 @@ VkResult mali_android_buffer_info(const native_handle_t *handle,
    return result;
 }
 
-VkResult mali_android_ahb_info(const AHardwareBuffer *buffer, struct mali_android_buffer *out)
+VkResult
+mali_android_buffer_info(const struct mali_physical_device *pdev,
+                         const native_handle_t *handle, struct mali_android_buffer *out)
+{
+   return android_buffer_info(pdev, handle, false, out);
+}
+
+static VkResult
+android_ahb_info(const struct mali_physical_device *pdev,
+                 const AHardwareBuffer *buffer, struct mali_android_buffer *out)
 {
    if (!buffer || !android_metadata_available()) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    AHardwareBuffer_Desc desc;
    android.describe(buffer, &desc);
-   VkResult r = mali_android_buffer_info(android.handle(buffer), out);
+   VkResult r = android_buffer_info(pdev, android.handle(buffer), true, out);
    if (r != VK_SUCCESS) return r;
    return desc.width == out->width && desc.height == out->height && desc.layers == out->layers &&
       desc.format == out->format && (desc.usage & (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
       AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER)) ? VK_SUCCESS : VK_ERROR_INVALID_EXTERNAL_HANDLE;
 }
 
-VkResult mali_android_image_layout(struct mali_image *image, const struct mali_android_buffer *info)
+VkResult
+mali_android_image_layout(const struct mali_physical_device *pdev,
+                           struct mali_image *image, const struct mali_android_buffer *info)
 {
    if (info->yuv.plane_count) {
       const struct vk_image *vi = &image->vk;
-      if (!debug_get_bool_option("UNIFIED_YUV", false) ||
+      if (!mali_ycbcr_external_enabled(pdev) ||
           vi->format != info->yuv.format || image->plane_count != info->yuv.plane_count ||
           vi->image_type != VK_IMAGE_TYPE_2D || vi->mip_levels != 1 || vi->array_layers != 1 ||
           vi->samples != 1 || vi->extent.width != info->width || vi->extent.height != info->height ||
@@ -370,10 +426,20 @@ VkResult mali_android_image_layout(struct mali_image *image, const struct mali_a
        util_format_linear(vk_format_to_pipe_format(vi->format)) != util_format_linear(vk_format_to_pipe_format(fmt)))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    enum pipe_format pf = image->planes[0].format;
+   struct mali_image_plane_layout layout;
+   if (info->modifier == MALI_MOD_AFBC_YTR) {
+      if (vi->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT) ||
+          !android_afbc_layout(info, pf, &layout))
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      image->planes[0].layout = layout;
+      image->size = info->allocation_size;
+      image->vk.drm_format_mod = info->modifier;
+      image->crc_header = 0;
+      return VK_SUCCESS;
+   }
    if (info->pixel_stride < vi->extent.width ||
        info->row_stride != (uint64_t)info->pixel_stride * util_format_get_blocksize(pf))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-   struct mali_image_plane_layout layout;
    const struct mali_image_layout_info li = {.format=pf,.modifier=DRM_FORMAT_MOD_LINEAR,
       .width=info->width,.height=info->height,.depth=1,.samples=1,.levels=1,.layers=info->layers};
    if (!mali_image_plane_layout_init(&li, 0, &layout)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -404,9 +470,9 @@ mali_android_external_image_info(struct mali_device *dev,
       vk_find_struct_const(in->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
    VkFormat format = mali_android_rgb_token_format(ext->externalFormat, NULL);
    if (format == VK_FORMAT_UNDEFINED && android.string_compare &&
-       mali_ycbcr_external_enabled(mali_device_physical(dev)->arch))
+       mali_ycbcr_external_enabled(mali_device_physical(dev)))
       format = mali_android_yuv_token_format(ext->externalFormat, NULL);
-   if (!mali_android_buffer_available() || !mem ||
+   if (!mali_android_ahb_images_available() || !mem ||
        mem->handleTypes != VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID ||
        format == VK_FORMAT_UNDEFINED || in->format != VK_FORMAT_UNDEFINED ||
        in->imageType != VK_IMAGE_TYPE_2D || in->extent.depth != 1 || in->mipLevels != 1 ||
@@ -439,14 +505,14 @@ mali_CreateSamplerYcbcrConversion(VkDevice device,
    VkFormat format = mali_android_rgb_token_format(external->externalFormat, &swap);
    bool yuv = false;
    if (format == VK_FORMAT_UNDEFINED && android.string_compare &&
-       mali_ycbcr_external_enabled(mali_device_physical(dev)->arch)) {
+       mali_ycbcr_external_enabled(mali_device_physical(dev))) {
       format = mali_android_yuv_token_format(external->externalFormat, &swap);
       yuv = mali_format_is_ycbcr(format);
    }
    if ((!yuv && info->ycbcrModel != VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY) ||
        info->forceExplicitReconstruction)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if (!mali_android_buffer_available() ||
+   if (!mali_android_ahb_images_available() ||
        info->format != VK_FORMAT_UNDEFINED || format == VK_FORMAT_UNDEFINED ||
        !(mali_format_image_features(mali_device_physical(dev), format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -473,7 +539,7 @@ VkResult mali_android_create_blob_fd(uint64_t size, int *out_fd)
    AHardwareBuffer *buffer = NULL;
    if (android.allocate(&desc, &buffer)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    struct mali_android_buffer metadata;
-   VkResult result = mali_android_ahb_info(buffer, &metadata);
+   VkResult result = android_ahb_info(NULL, buffer, &metadata);
    if (result == VK_SUCCESS && (metadata.format != AHARDWAREBUFFER_FORMAT_BLOB ||
                                metadata.allocation_size < size))
       result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -515,7 +581,6 @@ VkResult mali_android_allocate_memory(struct mali_device *dev, const VkMemoryAll
                                       const VkAllocationCallbacks *alloc, VkDeviceMemory *out)
 {
    *out = VK_NULL_HANDLE;
-   if (!mali_android_buffer_available()) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    const VkImportAndroidHardwareBufferInfoANDROID *import = vk_find_struct_const(info->pNext, IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID);
    const VkExportMemoryAllocateInfo *export = vk_find_struct_const(info->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
    if (export && (export->handleTypes & ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID))
@@ -523,6 +588,8 @@ VkResult mali_android_allocate_memory(struct mali_device *dev, const VkMemoryAll
    const VkMemoryDedicatedAllocateInfo *dedicated = vk_find_struct_const(info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
    VK_FROM_HANDLE(mali_image, image, dedicated ? dedicated->image : VK_NULL_HANDLE);
    VK_FROM_HANDLE(mali_buffer, buffer, dedicated ? dedicated->buffer : VK_NULL_HANDLE);
+   if (image ? !mali_android_ahb_images_available() : !mali_android_buffer_available())
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    AHardwareBuffer *ahb = import ? import->buffer : NULL;
    bool created = false;
    if (!ahb) {
@@ -551,12 +618,13 @@ VkResult mali_android_allocate_memory(struct mali_device *dev, const VkMemoryAll
       created = true;
    }
    struct mali_android_buffer metadata;
-   VkResult result = mali_android_ahb_info(ahb, &metadata);
+   const struct mali_physical_device *pdev = mali_device_physical(dev);
+   VkResult result = android_ahb_info(pdev, ahb, &metadata);
    if (result != VK_SUCCESS) goto done;
    if (image) {
       if (!image->ahb) {result=VK_ERROR_INVALID_EXTERNAL_HANDLE;goto done;}
       struct mali_image validation = *image;
-      result = mali_android_image_layout(&validation, &metadata);
+      result = mali_android_image_layout(pdev, &validation, &metadata);
       if (result != VK_SUCCESS) goto done;
    } else if (metadata.format != AHARDWAREBUFFER_FORMAT_BLOB ||
               (buffer && buffer->vk.size > metadata.allocation_size)) {
@@ -605,13 +673,21 @@ mali_GetAndroidHardwareBufferPropertiesANDROID(VkDevice device, const AHardwareB
                                                 VkAndroidHardwareBufferPropertiesANDROID *props)
 {
    VK_FROM_HANDLE(mali_device, dev, device);
-   if (!mali_android_buffer_available())
+   if (!buffer)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   if (!mali_android_ahb_images_available())
       return mali_android_blob_properties(device, buffer, props);
+   if (android.sdk31) {
+      AHardwareBuffer_Desc desc;
+      android.describe(buffer, &desc);
+      if (desc.format == AHARDWAREBUFFER_FORMAT_BLOB)
+         return mali_android_blob_properties(device, buffer, props);
+   }
    struct mali_android_buffer info;
-   VkResult r = mali_android_ahb_info(buffer, &info);
+   VkResult r = android_ahb_info(mali_device_physical(dev), buffer, &info);
    if (r != VK_SUCCESS) return r;
    const bool yuv = info.yuv.plane_count != 0;
-   if (yuv && !mali_ycbcr_external_enabled(mali_device_physical(dev)->arch))
+   if (yuv && !mali_ycbcr_external_enabled(mali_device_physical(dev)))
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    props->allocationSize=info.allocation_size;
    props->memoryTypeBits=1u << MALI_MEMORY_TYPE_EXTERNAL_CACHED;

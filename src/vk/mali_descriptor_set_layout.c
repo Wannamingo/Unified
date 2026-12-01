@@ -131,7 +131,7 @@ mali_CreateDescriptorSetLayout(VkDevice _device,
                       binding_count);
    VK_MULTIALLOC_DECL(&ma, struct mali_hw_desc, samplers, immutable_count);
    VK_MULTIALLOC_DECL(&ma, struct vk_ycbcr_conversion_state, conversions,
-                      mali_ycbcr_enabled(mali_device_physical(dev)->arch) ? immutable_count : 0);
+                      mali_ycbcr_enabled(mali_device_physical(dev)) ? immutable_count : 0);
 
    if (!vk_descriptor_set_layout_multizalloc(&dev->vk, &ma, pCreateInfo)) {
       free(bindings);

@@ -209,8 +209,7 @@ log_native_buffer(const VkNativeBufferANDROID *nb, const struct mali_image *imag
 
 VkResult
 mali_android_bind_native_buffer(struct mali_device *dev, struct mali_image *image,
-                                const VkNativeBufferANDROID *nb,
-                                const VkAllocationCallbacks *alloc)
+                                const VkNativeBufferANDROID *nb)
 {
    if (!mali_android_buffer_available()) {
    static int logged_first;
@@ -228,7 +227,7 @@ mali_android_bind_native_buffer(struct mali_device *dev, struct mali_image *imag
    /* Which fd is the buffer, and the stride when the gralloc does not
     * report one, are decided there: see mali_wsi.c. */
    const VkResult result =
-      mali_wsi_image_bind_native_handle(dev, image, (const int *)nb->handle, nb->stride, alloc);
+      mali_wsi_image_bind_native_handle(dev, image, (const int *)nb->handle, nb->stride);
    if (result != VK_SUCCESS)
       log_native_buffer(nb, image, true);
    else if (p_atomic_cmpxchg(&logged_first, 0, 1) == 0)
@@ -237,25 +236,15 @@ mali_android_bind_native_buffer(struct mali_device *dev, struct mali_image *imag
    }
 
    if (image->mem) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   const struct mali_physical_device *pdev = mali_device_physical(dev);
    struct mali_android_buffer info;
-   VkResult result = mali_android_buffer_info(nb->handle, &info);
+   VkResult result = mali_android_buffer_info(pdev, nb->handle, &info);
    if (result != VK_SUCCESS) return result;
    if (nb->stride < 0 || (nb->stride && (uint32_t)nb->stride != info.pixel_stride) ||
        (uint32_t)nb->format != info.format) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-   result = mali_android_image_layout(image, &info);
+   result = mali_android_image_layout(pdev, image, &info);
    if (result != VK_SUCCESS) return result;
-   int fd = fcntl(info.fd, F_DUPFD_CLOEXEC, 0);
-   if (fd < 0) return errno == EMFILE ? VK_ERROR_TOO_MANY_OBJECTS : VK_ERROR_OUT_OF_HOST_MEMORY;
-   const VkImportMemoryFdInfoKHR import = {.sType=VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-      .handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,.fd=fd};
-   const VkMemoryAllocateInfo ai = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=&import,
-      .allocationSize=info.allocation_size,.memoryTypeIndex=MALI_MEMORY_TYPE_UNCACHED};
-   VkDeviceMemory memory;
-   result=mali_AllocateMemory(mali_device_to_handle(dev),&ai,alloc,&memory);
-   if (result != VK_SUCCESS) {close(fd);return result;}
-   image->wsi_mem=image->mem=mali_device_memory_from_handle(memory);
-   image->mem_offset=0;image->base=mali_device_memory_gpu_va(image->mem,0);
-   return VK_SUCCESS;
+   return mali_wsi_import_dmabuf(dev, image, info.fd, info.allocation_size);
 }
 
 /* ---------------------------------------------------------------------- */
